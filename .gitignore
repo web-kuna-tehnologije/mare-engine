@@ -1,0 +1,15 @@
+/build*/
+/dist/
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.log
+logs/
+test_logs/
+test_diag_logs/
+.vs/

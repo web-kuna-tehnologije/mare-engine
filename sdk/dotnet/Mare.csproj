@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The managed wrapper over mare_sdk (todo 466). `dotnet build sdk/dotnet` is all it takes;
+       the native library has to be beside the output or on the loader path, which is what the
+       MARE_SDK_LIB property below copies when it is set:
+         dotnet build sdk/dotnet -p:MARE_SDK_LIB=../../build/Release/mare_sdk.dll           -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <AssemblyName>Mare</AssemblyName>
+    <RootNamespace>Mare</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MARE_SDK_LIB)' != ''">
+    <None Include="$(MARE_SDK_LIB)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

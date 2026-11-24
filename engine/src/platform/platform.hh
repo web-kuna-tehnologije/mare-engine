@@ -1,0 +1,109 @@
+// mare::platform - the engine's window, input and clock, with no framework behind it.
+//
+// Scope item 6: "Replace the v3 framework integration with a proper platform layer. Use GLFW or
+// SDL for low-level window/input support instead of rewriting OS APIs." The game reaches the
+// outside world through v3 today (app_create / app_swap / app_state, its keyboard and mouse,
+// its clock) - and v3's own app backend is the GLFW3 that is already vendored in ext/, so the
+// framework is a wrapper around the library we would pick anyway. This is that library, behind
+// an interface the engine owns.
+//
+// Deliberately thin, and deliberately an interface:
+//   * the engine never includes a windowing header - only this one;
+//   * the backend lives in its own target (mare_platform_glfw), so a headless build, a server
+//     or a test links the engine and never pulls GLFW, a window or a GL context in;
+//   * key and mouse-button codes ARE GLFW's codes. The game already writes GLFW_KEY_F6, every
+//     backend worth having maps to them, and a translation table nobody reads is a bug farm.
+//
+// Nothing here is Mare-specific, and nothing here knows the game exists.
+
+#ifndef MARE_PLATFORM_PLATFORM_HH
+#define MARE_PLATFORM_PLATFORM_HH
+
+#include <memory>
+
+namespace mare::platform {
+
+struct WindowDesc {
+    const char *title = "mare";
+    int  width = 1280, height = 720;
+    bool resizable = true;
+    bool visible = true;         // false: created hidden (offscreen capture, tests, CI)
+    int  msaa = 0;               // 0 = off
+    int  gl_major = 3, gl_minor = 3;
+    bool gl_core = true;
+    int  swap_interval = 1;      // 0 off, 1 vsync, -1 adaptive where supported
+    // 0.23.7 ([426] the game's window): what the game's renderer asks of its context. The
+    // defaults leave every existing caller exactly as it was.
+    bool gl_any_version = false; // true: no version/profile hint - the driver's newest context (the game's GL path)
+    int  depth_bits = 0;         // 0 = the backend default; a failed request retries at 24
+    bool srgb = false;           // an sRGB-capable default framebuffer
+    bool debug = false;          // a debug context
+    bool no_error = false;       // a no-error context (retail)
+    bool decorated = true;
+    bool transparent = false;    // a transparent framebuffer
+    bool centered = false;       // centred on the primary monitor's work area
+    bool maximized = false;      // maximised once created
+    bool fullscreen = false;     // on the primary monitor at its own mode
+};
+
+// 0.23.8: what happened to a key since the last poll, in GLFW's vocabulary - a UI needs the
+// events (a key repeat is a keystroke), not just the current state.
+struct KeyEvent {
+    int key;                     // GLFW key code
+    int action;                  // 0 release, 1 press, 2 repeat
+    int mods;                    // GLFW modifier bits
+};
+
+struct MouseState {
+    double x = 0, y = 0;         // window coordinates, top-left origin
+    double scroll = 0;           // accumulated wheel since the last poll()
+    bool left = false, right = false, middle = false;
+};
+
+// One window with its graphics context. Create it through create_window(); the backend owns
+// everything behind the interface and tears it down in the destructor.
+class Window {
+public:
+    virtual ~Window() = default;
+
+    virtual bool should_close() const = 0;
+    virtual void request_close() = 0;
+    virtual void poll() = 0;                         // pump events, refresh input state
+    virtual void swap() = 0;                         // present the back buffer
+    virtual void make_current() = 0;                 // bind this window's context to this thread
+
+    virtual void framebuffer_size(int *w, int *h) const = 0;   // pixels (what the renderer uses)
+    virtual void window_size(int *w, int *h) const = 0;        // screen coordinates (what the UI uses)
+    virtual void set_title(const char *title) = 0;
+    virtual void set_swap_interval(int interval) = 0;
+    virtual float refresh_hz() const = 0;            // 0 when unknown
+    virtual void *native_handle() const = 0;         // GLFWwindow* for the GLFW backend
+
+    virtual bool key_down(int key) const = 0;        // GLFW key codes
+    virtual MouseState mouse() const = 0;
+
+    // 0.23.8: the event queues filled since the last poll(). Both drain what they return, and
+    // both are how a UI gets keystrokes and typed text without the backend knowing what a UI is.
+    virtual int poll_key_events(KeyEvent *dst, int cap) = 0;
+    virtual int poll_text(unsigned *codepoints, int cap) = 0;   // Unicode code points typed
+
+    // Clear the back buffer. A platform layer has no business drawing, and this goes the moment
+    // the RHI moves into the engine (scope items 8-9) - until then it is what lets a program
+    // prove the context is live without linking a renderer.
+    virtual void clear(float r, float g, float b) = 0;
+
+    // Read the front buffer back as 8-bit RGB, bottom-up rows flipped to top-down. Used by the
+    // standalone sample and by any test that wants a picture without a screenshot tool.
+    virtual bool capture_rgb(unsigned char *dst, int w, int h) = 0;
+};
+
+// Defined by the backend target that is linked (mare_platform_glfw today). A program that links
+// only mare_engine never references these, so it never needs a backend at all.
+std::unique_ptr<Window> create_window(const WindowDesc &desc);
+const char *backend_name();
+
+double clock_seconds();     // monotonic, from the backend's high-resolution timer
+
+}  // namespace mare::platform
+
+#endif

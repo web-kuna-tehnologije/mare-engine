@@ -1,0 +1,196 @@
+// RHI: the API-agnostic render hardware interface. Every GL call the game makes goes through
+// this header; the active backend (rhi_gl.c today, Vulkan/DX12 later) is picked at compile time
+// in mare.c. v3's own drawing (debug draw, microui) stays inside the framework.
+//
+// Design notes for future backends:
+// * Pipelines bake in blend/depth/primitive state at creation (no loose state switches).
+// * Geometry objects own their vertex/index/instance buffers (a VAO on GL, plain buffer
+//   bindings on Vulkan/DX12). Instance data is streamed per frame via rhi_geometry_instances.
+// * Uniforms are set by cached location while a pipeline is bound; a non-GL backend maps the
+//   same calls onto a per-pipeline uniform block updated at draw time.
+// * All vertex attributes are float (matches every mesh in the game).
+
+#ifndef MARE_RHI_H
+#define MARE_RHI_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum rhi_format_t {               // texture formats (grows with HDR/sRGB work)
+    RHI_FMT_R32F, RHI_FMT_RGB8, RHI_FMT_RGBA8, RHI_FMT_SRGB8, RHI_FMT_SRGB8_A8,
+    RHI_FMT_RGBA16F, RHI_FMT_DEPTH24,
+} rhi_format_t;
+// MIPMAP builds a full mip chain and filters trilinearly: required for any texture that is
+// minified (an unmipmapped normal map aliases into per-pixel specular sparkle at distance)
+typedef enum rhi_filter_t { RHI_FILTER_NEAREST, RHI_FILTER_LINEAR, RHI_FILTER_MIPMAP } rhi_filter_t;
+typedef enum rhi_wrap_t   { RHI_WRAP_CLAMP, RHI_WRAP_REPEAT } rhi_wrap_t;
+typedef enum rhi_blend_t  { RHI_BLEND_NONE, RHI_BLEND_ALPHA } rhi_blend_t;
+typedef enum rhi_usage_t  { RHI_USAGE_STATIC, RHI_USAGE_STREAM } rhi_usage_t;
+
+// opaque handles: 'id' is backend-private, 0 = invalid
+typedef struct rhi_texture_t  { unsigned id; int w, h; rhi_format_t fmt; } rhi_texture_t;
+typedef struct rhi_pipeline_t {
+    unsigned id;                                   // backend program/pipeline object
+    int   depth_test, depth_write; rhi_blend_t blend;
+    int   patches;                                 // >0: tessellated, draws GL_PATCHES of this many vertices
+    int   nuniforms; const char *names[24]; int locs[24];   // cached uniform locations
+    int   lines;                                   // 1: the geometry is a line list (a geometry stage expands it)
+} rhi_pipeline_t;
+
+// vertex layout: per-attribute buffer slot (0 = vertex, 1 = instance), float component count,
+// byte offset in that buffer's stride, and divisor (0 per-vertex, 1 per-instance)
+typedef struct rhi_attr_t   { const char *name; int buffer, components, offset, divisor; } rhi_attr_t;
+typedef struct rhi_layout_t { const rhi_attr_t *attrs; int nattrs; int stride[2]; } rhi_layout_t;
+
+typedef struct rhi_pipeline_desc_t {
+    const char *vs, *fs;                 // GLSL bodies; the backend prepends its version header
+    const char *tcs, *tes;               // optional tessellation control/evaluation stages (GL 4.0; rhi_tessellation_supported)
+    int patch_verts;                     // control points per patch when tcs/tes are given (4 for quads)
+    const rhi_layout_t *layout;          // attribute names bound in declaration order
+    const char **uniforms;               // NULL-terminated names to pre-resolve (optional)
+    int depth_test, depth_write;         // default off: set explicitly
+    rhi_blend_t blend;
+    // optional geometry stage (GL 3.2; rhi_geometry_shader_supported). The rig's cordage is
+    // drawn as line segments the stage expands to screen-facing quads with a pixel minimum
+    // (meshes/rope.geom); callers keep a plain-triangle fallback.
+    const char *gs;
+    int lines;                           // 1: draw the geometry as GL_LINES (pairs of vertices)
+} rhi_pipeline_desc_t;
+
+// offscreen render target: one colour attachment + optional depth
+typedef struct rhi_target_t { unsigned fbo; rhi_texture_t color, depth; int w, h; } rhi_target_t;
+
+// geometry: vertex buffer (+ optional u32 index buffer, + optional streamed instance buffer)
+typedef struct rhi_geometry_t {
+    unsigned vao, vbo, ebo, ibo;         // backend-private
+    int nverts, nindices, inst_stride, inst_capacity, vstride;
+} rhi_geometry_t;
+
+// device
+void        rhi_init(void);                            // after the window/context exists
+const char *rhi_info(void);                            // "<renderer> | <api version>" for logs
+int         rhi_check_errors(const char *where);       // logs pending backend errors, returns count
+
+// frame & render targets
+void rhi_frame_begin(int w, int h, float r, float g, float b);   // backbuffer: viewport + clear color/depth, depth LEQUAL
+rhi_target_t rhi_target_make(int w, int h, rhi_format_t color_fmt, int with_depth);  // fatal if incomplete
+rhi_target_t rhi_target_depth_make(int w, int h);                // depth-only target (shadow maps)
+void rhi_viewport(int x, int y, int w, int h);                   // sub-rect of the bound target (shadow atlas tiles)
+// 0.23.8: scissor, in the bound target's pixels with the origin bottom-left (the UI clips its
+// panels with it). rhi_scissor_off() restores drawing to the whole target.
+void rhi_scissor(int x, int y, int w, int h);
+void rhi_scissor_off(void);
+void rhi_target_clear_depth(const rhi_target_t *t);              // bind a depth-only target and clear it
+void rhi_target_free(rhi_target_t *t);                           // for resize (recreate after)
+void rhi_target_begin(const rhi_target_t *t, float r, float g, float b);  // bind + viewport + clear color/depth
+void rhi_target_resume(const rhi_target_t *t);                             // bind + viewport, keep contents (continue drawing into it)
+void rhi_backbuffer(int w, int h);                               // bind the window backbuffer, no clear
+void rhi_read_pixels(int x, int y, int w, int h, unsigned char *rgba);    // from the bound target (screenshots, smoke tests)
+void rhi_target_snapshot(const rhi_target_t *t, rhi_texture_t *dst);     // copy the bound target's colour into dst (created/resized to match): the scene behind the water
+void rhi_target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst);   // ... and its depth (never sample a target's live depth attachment while drawing into it)
+void rhi_read_depth(const rhi_target_t *t, float *depth);                 // whole depth attachment (shadow-map debugging)
+
+// pipelines & uniforms (setters require the pipeline to be bound)
+rhi_pipeline_t rhi_pipeline_make(const rhi_pipeline_desc_t *d);  // fatal on compile/link failure
+void rhi_pipeline_destroy(rhi_pipeline_t *p);
+void rhi_pipeline_bind(const rhi_pipeline_t *p);                 // program + its depth/blend state
+int  rhi_uniform(const rhi_pipeline_t *p, const char *name);     // cached lookup (-1 if unknown)
+void rhi_set_f1(int loc, float x);
+void rhi_set_f2(int loc, float x, float y);
+void rhi_set_f3(int loc, float x, float y, float z);
+void rhi_set_f4(int loc, float x, float y, float z, float w);
+void rhi_set_i1(int loc, int x);
+void rhi_set_mat4(int loc, const float *m16);
+void rhi_set_f3v(int loc, const float *v, int n);
+void rhi_set_f4v(int loc, const float *v, int n);
+void rhi_set_f1v(int loc, const float *v, int n);
+
+// textures
+rhi_texture_t rhi_texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap, const void *data);
+void rhi_texture_update(rhi_texture_t *t, const void *data);     // full-size upload
+void rhi_texture_destroy(rhi_texture_t *t);                      // 0.23.5: give it back to the driver (the cache evicts with this); clears *t
+// Upload one sub-rectangle (the height atlas pages a 512x512 tile into a slot of a much
+// larger texture without touching the rest of it).
+void rhi_texture_update_rect(rhi_texture_t *t, int x, int y, int w, int h, const void *data);
+void rhi_texture_bind(int slot, const rhi_texture_t *t);
+
+// geometry & draws
+rhi_geometry_t rhi_geometry_make(const rhi_layout_t *layout, const void *verts, int nverts,
+                                 const unsigned *indices, int nindices);  // indices optional
+void rhi_geometry_instances(rhi_geometry_t *g, const void *data, int n); // stream per-frame instance data (grows the buffer)
+void rhi_geometry_free(rhi_geometry_t *g);           // release the buffers (LOD streaming evicts meshes)
+// Re-upload the vertex data of a *dynamic* geometry (a simulated flag, rebuilt every frame): the
+// buffer is orphaned and refilled, growing when `nverts` outruns what was allocated.
+void rhi_geometry_update(rhi_geometry_t *g, const void *verts, int nverts);
+void rhi_draw(rhi_geometry_t *g, int ninstances);    // indexed if indices exist; ninstances 0 = plain draw
+
+// per-frame statistics (draw calls, instances drawn, triangles, bytes streamed to the GPU);
+// reset by rhi_frame_stats_reset at the top of the frame, shown in the dev dashboard
+typedef struct rhi_stats_t { int draws, instances, tris; size_t upload_bytes; } rhi_stats_t;
+void rhi_frame_stats_reset(void);
+rhi_stats_t rhi_frame_stats(void);
+
+// --------------------------------------------------------------------------
+// GPU profiling (DESIGN_RENDERER.md step 10)
+//
+// Timer scopes measure how long the GPU actually spent on a pass. Results are read back a few
+// frames late so the CPU never blocks waiting for the GPU; rhi_gpu_ms() returns the newest
+// completed measurement for a scope. Backends without timer queries report 0 and set
+// rhi_gpu_timers_supported() to 0.
+#define RHI_GPU_SCOPES 12
+int   rhi_gpu_scope(const char *name);        // stable id, created on first use
+void  rhi_gpu_begin(int scope);               // scopes must not nest
+void  rhi_gpu_end(void);
+void  rhi_gpu_collect(void);                  // once per frame: harvest finished queries
+float rhi_gpu_ms(int scope);                  // newest completed timing, ms
+const char *rhi_gpu_scope_name(int scope);
+int   rhi_gpu_scope_count(void);
+int   rhi_gpu_timers_supported(void);
+
+// GPU memory accounting: bytes the RHI has allocated for textures, render targets, vertex,
+// index and instance buffers. This is what *we* asked for, not what the driver committed.
+// occlusion queries (occquery.c): "did any sample of the draws between begin and end pass the
+// depth test". Results arrive a frame or more later; poll with rhi_query_result.
+int      rhi_occlusion_supported(void);
+unsigned rhi_query_make(void);                 // 0 if unsupported
+void     rhi_query_begin(unsigned q);
+void     rhi_query_end(void);
+int      rhi_query_result(unsigned q, int *passed);   // 1 when the result is in (passed = any sample drew)
+void     rhi_color_write(int on);              // colour mask for depth-only proxy draws (restore to 1)
+
+// tessellation (DESIGN_VISUAL.md step 5): available on GL 4.0+ contexts; a pipeline with
+// tcs/tes draws its geometry as patches. Callers keep a non-tessellated fallback.
+int rhi_tessellation_supported(void);
+// geometry stage (GL 3.2+): a pipeline with `gs` runs it between the vertex and fragment
+// stages. MARE_GEOM=0 disables it (every user has a vertex-only fallback).
+int rhi_geometry_shader_supported(void);
+// The Vulkan sky pass (docs/ROADMAP.md "port a real pass to Vulkan"): render the sky from a
+// 40-float std140 UBO into w*h RGBA8, offscreen, on the Vulkan device. Returns 1 when drawn,
+// 0 when the backend cannot (GL, or a build without glslangValidator). gfx/sky.cc compares
+// the result against the GL pass at start-up.
+int rhi_vk_sky_offscreen(const float *ubo40, int w, int h, unsigned char *rgba);
+
+// Backend selection (docs/REWRITE_PLAN.md T4/T8): "gl" (default), "vulkan", "dx12". Must be
+// called before rhi_init; also read from MARE_RHI. The non-GL backends are bring-up devices
+// today - they open the API, report the adapter and hand every draw to the GL device.
+void        rhi_select(const char *backend);
+const char *rhi_backend(void);                       // the active backend's name
+
+// anisotropic filtering (DESIGN_VISUAL.md step 2): applied to every mipmapped texture at
+// creation. 1 = off/unsupported. Changing it affects textures made afterwards; rhi_reanisotropy
+// re-applies the current level to the textures that already exist (dashboard knob).
+float rhi_anisotropy(void);
+float rhi_anisotropy_max(void);
+void  rhi_set_anisotropy(float level);         // also re-applies to the mipmapped textures already made
+
+typedef struct rhi_mem_t { size_t textures, targets, buffers; int ntextures, nbuffers; } rhi_mem_t;
+rhi_mem_t rhi_memory(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

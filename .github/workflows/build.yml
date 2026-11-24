@@ -1,0 +1,34 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            backend: "null"
+          - os: windows-latest
+            backend: glfw
+          - os: ubuntu-latest
+            backend: "null"
+          - os: ubuntu-latest
+            backend: glfw
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux graphics development libraries
+        if: runner.os == 'Linux' && matrix.backend == 'glfw'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev
+      - name: Configure
+        run: cmake -S . -B build -DMARE_PLATFORM_BACKEND=${{ matrix.backend }}
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure

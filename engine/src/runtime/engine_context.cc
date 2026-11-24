@@ -1,0 +1,150 @@
+#include "engine_context.hh"
+
+#include <cassert>
+#include <vector>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <memory>
+
+#include "../core/diag.hh"
+#include "../core/services.hh"
+#include "../core/worker_pool.hh"
+#include "../core/jobs.h"
+#include "../assets/asset.h"
+#include "../platform/sys.hh"
+#include "entity_manager.hh"
+#include "module_registry.hh"
+#include "scene.hh"
+
+namespace mare::runtime {
+
+static EngineContext *g_current = nullptr;
+static std::vector<EngineContext *> g_alive;   // 0.23.12: every live context, in creation order
+
+EngineContext *EngineContext::current() { return g_current; }
+
+// 0.23.12 (todo 431): every face the engine exposes without a handle resolves through these
+// pointers, so making a context current is exactly this - and nothing else has to know.
+void EngineContext::bind_current() {
+    g_current = this;
+    core::Diagnostics::set_current(diag_.get());
+    core::WorkerPool::set_current(jobs_.get());
+    assets::registry_set_current(assets_);
+    EntityManager::set_current(entities_.get());
+    scene_set_current(scene_.get());
+}
+
+void EngineContext::make_current() {
+    if (g_current == this) return;
+    bind_current();
+    LOG_DEBUG("engine", "%s: made current", cfg_.name ? cfg_.name : "mare");
+}
+
+EngineContext::EngineContext(const EngineConfig &cfg) : cfg_(cfg) {
+    // 0.23.12: a second context no longer asserts - it becomes the current one while it is
+    // built (its diagnostics must be current for its own start-up lines), and the previous one
+    // can be made current again with make_current().
+    g_alive.push_back(this);
+    g_current = this;
+    // 0.23.3: through the platform layer - the engine does not know which CRT it is on
+    if (cfg_.asset_root && cfg_.asset_root[0]) platform::sys::set_env("MARE_ASSETS", cfg_.asset_root);
+    // Order matters and is the whole point of owning it: diagnostics first so everything after
+    // can log; the pool before anything that could submit to it; the registry before any asset
+    // call. Each is constructed here and made current, so instance()/registry() resolve to the
+    // objects this context owns (0.23.1, stage B).
+    diag_ = std::make_unique<core::Diagnostics>();
+    core::Diagnostics::set_current(diag_.get());
+    diag_->init(&cfg_.diag);
+
+    jobs_ = std::make_unique<core::WorkerPool>();
+    core::WorkerPool::set_current(jobs_.get());
+    workers_ = jobs_->start(cfg_.workers);
+
+    assets_ = assets::registry_create();
+    assets::registry_set_current(assets_);
+
+    entities_ = std::make_unique<EntityManager>();
+    EntityManager::set_current(entities_.get());
+    modules_ = std::make_unique<ModuleRegistry>();
+    scene_ = std::make_unique<Scene>();            // 0.23.8 (item 10): this context's scene graph
+    scene_set_current(scene_.get());
+
+    // 0.23.4 (scope item 4): from here until this context dies, the subsystems have an owner.
+    // Anything that reaches one without going through a context is a caller bug and says so
+    // (core/services.hh) instead of quietly getting an ownerless default.
+    core::services_set_strict(true);
+    LOG_INFO("jobs", "%s: %d worker threads, %d slots", workers_ ? "job system" : "job system (synchronous)",
+             workers_, jobs_slot_count());
+    LOG_INFO("engine", "%s: engine context up", cfg_.name ? cfg_.name : "mare");
+}
+
+EngineContext::~EngineContext() {
+    // Reverse of construction: entities first (they hold GPU and asset handles), then the pool
+    // joins while logging still works, then the assets' CPU copies go, then the run file closes
+    // with its summary. Each subsystem is un-currented before it is destroyed, so nothing can
+    // reach a half-torn-down engine through instance(). 0.23.12: a context tears itself down
+    // AS the current one (asset_unload_all and the logging below resolve through the faces),
+    // and hands the faces back to whichever context was current before, if another one was.
+    // "Whichever was current before": the previous current context if this one was not current,
+    // otherwise the most recently created of the contexts still alive.
+    EngineContext *prev = g_current == this ? nullptr : g_current;
+    for (size_t i = 0; i < g_alive.size(); ++i) if (g_alive[i] == this) { g_alive.erase(g_alive.begin() + (long)i); break; }
+    if (!prev && !g_alive.empty()) prev = g_alive.back();
+    if (g_current != this) bind_current();
+    core::services_set_strict(false);
+    scene_set_current(nullptr);           // 0.23.8: the scene goes with its context
+    scene_.reset();
+    modules_.reset();                     // before the entities: a module may hold one
+    EntityManager::set_current(nullptr);
+    entities_.reset();
+
+    jobs_->stop();
+
+    if (stores_opened_) asset_unload_all();
+    assets::registry_set_current(nullptr);
+    assets::registry_destroy(assets_);
+    assets_ = nullptr;
+
+    core::WorkerPool::set_current(nullptr);
+    jobs_.reset();
+
+    LOG_INFO("engine", "%s: engine context down", cfg_.name ? cfg_.name : "mare");
+    diag_->shutdown();
+    core::Diagnostics::set_current(nullptr);
+    diag_.reset();
+    g_current = nullptr;
+    if (prev) { prev->bind_current(); core::services_set_strict(true); }
+}
+
+core::Diagnostics     &EngineContext::diag()     { return *diag_; }
+core::WorkerPool      &EngineContext::jobs()     { return *jobs_; }
+EntityManager         &EngineContext::entities() { return *entities_; }
+ModuleRegistry        &EngineContext::modules()  { return *modules_; }
+Scene                 &EngineContext::scene()    { return *scene_; }
+assets::AssetRegistry &EngineContext::assets()   { return *assets_; }
+
+int EngineContext::open_asset_stores(int *store_count, int *extra_count) {
+    // 0.22.43: say WHICH store, every run. A session spent on "the ships are gone" ended at an
+    // asset tree nobody could name from the log, and the extra manifest - where the whole
+    // authored fleet lives - was simply absent. The root, the extra and the counts are one
+    // line each, and both executables get them from here instead of each keeping a copy.
+    int n_extra = 0, n_store = 0;
+    const char *ex = cfg_.extra_manifest ? cfg_.extra_manifest : getenv("MARE_ASSET_EXTRA");
+    char em[512]; snprintf(em, sizeof em, "%s", ex ? ex : "../assets_v2/manifest.json");
+    FILE *probe = fopen(em, "rb");
+    if (probe) { fclose(probe); n_extra = asset_registry_load(em); }
+    LOG_INFO("asset", "extra manifest %s: %s%s", em, probe ? "" : "ABSENT - ", probe ? "registered" :
+             "the authored fleet lives there (tools/v2_import.py -> build/assets_v2); classes bound to it will not be drawn");
+    if (n_extra) LOG_INFO("asset", "%d assets from the extra manifest, registered on top of the store", n_extra);
+    LOG_INFO("asset", "asset store %s%s", asset_root(), getenv("MARE_ASSETS") ? " (MARE_ASSETS)" : "");
+    char manifest[512]; snprintf(manifest, sizeof manifest, "%s/manifest.json", asset_root());
+    n_store = asset_registry_load(manifest);
+    stores_opened_ = true;
+    if (store_count) *store_count = n_store;
+    if (extra_count) *extra_count = n_extra;
+    return asset_count();
+}
+
+}  // namespace mare::runtime
