@@ -68,6 +68,7 @@ public:
 
     bool should_close() const override { return glfwWindowShouldClose(w_) != 0; }
     void request_close() override { glfwSetWindowShouldClose(w_, 1); }
+    void cancel_close() override { glfwSetWindowShouldClose(w_, 0); }
     void poll() override { scroll_ = 0; nkeys_ = 0; ntext_ = 0; glfwPollEvents(); }
     void swap() override { glfwSwapBuffers(w_); }
     void make_current() override { glfwMakeContextCurrent(w_); }
@@ -127,8 +128,56 @@ public:
         return true;
     }
 
+    void show() override { glfwShowWindow(w_); }
+    int display_mode() const override { return mode_; }
+    void set_display_mode(int mode) override {
+        if (mode < kWindowed || mode > kFullscreen || mode == mode_) return;
+        if (mode_ == kWindowed) {                    // remember where the window was, to come back to
+            was_max_ = glfwGetWindowAttrib(w_, GLFW_MAXIMIZED) != 0;
+            if (was_max_) glfwRestoreWindow(w_);
+            glfwGetWindowPos(w_, &wx_, &wy_); glfwGetWindowSize(w_, &ww_, &wh_);
+            have_rect_ = true;
+        }
+        GLFWmonitor *mon = current_monitor();
+        const GLFWvidmode *vm = mon ? glfwGetVideoMode(mon) : nullptr;
+        if (mode == kFullscreen && mon && vm) {
+            glfwSetWindowMonitor(w_, mon, 0, 0, vm->width, vm->height, vm->refreshRate);
+        } else if (mode == kBorderless && mon && vm) {
+            int mx = 0, my = 0; glfwGetMonitorPos(mon, &mx, &my);
+            if (glfwGetWindowMonitor(w_)) glfwSetWindowMonitor(w_, nullptr, mx, my, vm->width, vm->height, GLFW_DONT_CARE);
+            glfwSetWindowAttrib(w_, GLFW_DECORATED, GLFW_FALSE);
+            glfwSetWindowAttrib(w_, GLFW_FLOATING, GLFW_FALSE);
+            glfwSetWindowMonitor(w_, nullptr, mx, my, vm->width, vm->height, GLFW_DONT_CARE);
+        } else {
+            mode = kWindowed;
+            int x = wx_, y = wy_, w = ww_, h = wh_;
+            if (!have_rect_ && vm) { w = vm->width * 3 / 4; h = vm->height * 3 / 4; int mx = 0, my = 0; glfwGetMonitorPos(mon, &mx, &my); x = mx + (vm->width - w) / 2; y = my + (vm->height - h) / 2; }
+            glfwSetWindowMonitor(w_, nullptr, x, y, w, h, GLFW_DONT_CARE);
+            glfwSetWindowAttrib(w_, GLFW_DECORATED, GLFW_TRUE);
+            glfwSetWindowPos(w_, x, y);              // decorating moves the client area; put it back
+            if (was_max_) glfwMaximizeWindow(w_);
+        }
+        mode_ = mode;
+        glfwFocusWindow(w_);
+    }
+
 private:
+    // The monitor holding the window's centre (the primary one when it is off every screen).
+    GLFWmonitor *current_monitor() const {
+        if (GLFWmonitor *m = glfwGetWindowMonitor(w_)) return m;
+        int x = 0, y = 0, w = 0, h = 0; glfwGetWindowPos(w_, &x, &y); glfwGetWindowSize(w_, &w, &h);
+        int cx = x + w / 2, cy = y + h / 2, n = 0;
+        GLFWmonitor **mons = glfwGetMonitors(&n);
+        for (int i = 0; i < n; ++i) {
+            const GLFWvidmode *vm = glfwGetVideoMode(mons[i]); int mx = 0, my = 0; glfwGetMonitorPos(mons[i], &mx, &my);
+            if (vm && cx >= mx && cy >= my && cx < mx + vm->width && cy < my + vm->height) return mons[i];
+        }
+        return glfwGetPrimaryMonitor();
+    }
+
     GLFWwindow *w_ = nullptr;
+    int mode_ = kWindowed;
+    int wx_ = 0, wy_ = 0, ww_ = 0, wh_ = 0; bool have_rect_ = false, was_max_ = false;
     double scroll_ = 0;
     KeyEvent keys_[64] = {}; int nkeys_ = 0;      // filled by the callbacks between poll()s
     unsigned text_[32] = {}; int ntext_ = 0;

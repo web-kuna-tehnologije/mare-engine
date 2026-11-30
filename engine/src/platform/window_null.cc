@@ -24,6 +24,7 @@ public:
 
     bool should_close() const override { return close_; }
     void request_close() override { close_ = true; }
+    void cancel_close() override { close_ = false; }
     void poll() override { ++frames_; }
     void swap() override {}
     void make_current() override {}

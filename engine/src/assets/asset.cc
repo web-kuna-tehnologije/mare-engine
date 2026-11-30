@@ -155,6 +155,8 @@ int AssetRegistry::desc_parse(const char *json, size_t n, const char *dir, asset
     // vertex colours - the v1 scans all have one. The prepass downgrades to baking when a mesh
     // turns out to carry none, so a descriptor never has to know.
     if (!d->uv_tex && (d->type == ASSET_SHIP || d->type == ASSET_SHIP_PART) && asset_embedded_textures_default()) d->uv_tex = 2;
+    d->surface_maps = jbool(&j, jget(&j, 0, "surface_maps"), 0);
+    d->depth_scale = (float)jnum(&j, jget(&j, 0, "depth_scale"), 0);
     int coll = jget(&j, 0, "collision");
     if (coll >= 0) {
         if ((t = asset_parse_enum(&j, jget(&j, coll, "type"), coll_names, 3, COLL_NONE)) < 0) { snprintf(err, errcap, "unknown collision type (none|aabb|sphere)"); goto done; }
@@ -170,6 +172,9 @@ done:
 }
 
 int AssetRegistry::desc_validate(const asset_desc_t *d, char *err, size_t errcap) {
+    if (!std::isfinite(d->depth_scale) || d->depth_scale < 0.f || d->depth_scale > 0.02f)
+        DFAIL("'%s': depth_scale must be finite and in [0,0.02]", d->name);
+    if (d->surface_maps && d->uv_tex != 1) DFAIL("'%s': surface_maps requires UV texture sidecars", d->name);
     if (!d->name[0]) DFAIL("descriptor has no 'name'");
     if (strpbrk(d->name, "/\\ \t\"")) DFAIL("asset name '%s' may not contain spaces or slashes", d->name);
     if (d->nlods < 1 || d->nlods > ASSET_MAX_LODS) DFAIL("'%s': %d LODs (1..%d allowed)", d->name, d->nlods, ASSET_MAX_LODS);
@@ -211,18 +216,56 @@ const char *AssetRegistry::root(void) {
     return asset_root_path;
 }
 
-int AssetRegistry::register_desc(const char *desc_path) {
+int AssetRegistry::register_desc(const char *desc_path, OverrideKind kind) {
+    const bool replace_unloaded = kind != OverrideKind::None;
+    const bool ship_override = kind == OverrideKind::Ship;
     size_t n; char *json = asset_read_text(desc_path, &n);
     if (!json) { LOG_ERROR("asset", "cannot read descriptor %s", desc_path); return -1; }
-    if (nassets >= ASSET_MAX) { free(json); LOG_ERROR("asset", "registry full (%d)", ASSET_MAX); return -1; }
     char dir[ASSET_PATH], err[256] = "";
     asset_path_dir(desc_path, dir, sizeof dir);
-    asset_t *a = &assets[nassets];
-    memset(a, 0, sizeof *a);
-    int ok = desc_parse(json, n, dir, &a->desc, err, sizeof err);
+    asset_desc_t parsed{};
+    int ok = desc_parse(json, n, dir, &parsed, err, sizeof err);
     free(json);
     if (!ok) { LOG_ERROR("asset", "%s: %s", desc_path, err); return -1; }
-    if (find(a->desc.name)) { LOG_ERROR("asset", "%s: duplicate asset name '%s'", desc_path, a->desc.name); return -1; }
+    asset_t *existing = find(parsed.name);
+    if (replace_unloaded) {
+        bool allowed = ship_override ? (parsed.type == ASSET_SHIP || parsed.type == ASSET_SHIP_PART)
+                                     : (parsed.type == ASSET_BUILDING || parsed.type == ASSET_PROP);
+        if (!allowed ||
+            (existing && (existing->state != ASSET_UNLOADED || existing->desc.type != parsed.type ||
+                          strcmp(existing->desc.role, parsed.role)))) {
+            LOG_ERROR("asset", "%s: %s override requires an unloaded asset of an allowed type with matching type and role",
+                      desc_path, ship_override ? "ship" : "city");
+            return -1;
+        }
+        for (int l = 0; l < parsed.nlods; ++l) {
+            char file[ASSET_PATH * 2]; snprintf(file, sizeof file, "%s/%s", parsed.dir, parsed.lod[l].file);
+            if (!asset_file_exists(file)) {
+                LOG_ERROR("asset", "%s: override LOD %d missing: %s (existing descriptor retained)", desc_path, l, file);
+                return -1;
+            }
+        }
+        if (parsed.surface_maps) {
+            const char *maps[] = {"albedo.png", "normal.png", "surface.png"};
+            for (const char *name : maps) {
+                char file[ASSET_PATH * 2]; snprintf(file, sizeof file, "%s/%s", parsed.dir, name);
+                if (!asset_file_exists(file)) {
+                    LOG_ERROR("asset", "%s: required surface map missing: %s (existing descriptor retained)", desc_path, file);
+                    return -1;
+                }
+            }
+        }
+    }
+    if (existing) {
+        if (!replace_unloaded) { LOG_ERROR("asset", "%s: duplicate asset name '%s'", desc_path, parsed.name); return -1; }
+        LOG_INFO("asset", "%s override '%s': %s -> %s (%d LODs)", ship_override ? "ship" : "city", parsed.name, existing->desc.dir, parsed.dir, parsed.nlods);
+        existing->desc = parsed;
+        return (int)(existing - assets);
+    }
+    if (nassets >= ASSET_MAX) { LOG_ERROR("asset", "registry full (%d)", ASSET_MAX); return -1; }
+    asset_t *a = &assets[nassets];
+    memset(a, 0, sizeof *a);
+    a->desc = parsed;
     LOG_DEBUG("asset", "registered '%s' (%s, %d LOD%s) from %s", a->desc.name, type_name(a->desc.type), a->desc.nlods, a->desc.nlods == 1 ? "" : "s", desc_path);
     return nassets++;
 }
@@ -269,7 +312,7 @@ asset_t *AssetRegistry::get(const char *name) {
     if (a->state == ASSET_UNLOADED) request(a);
     return a->state == ASSET_LOADED ? a : NULL;
 }
-int AssetRegistry::loading_count(void) { int n = 0; for (int i = 0; i < nassets; ++i) n += assets[i].state == ASSET_LOADING; return n; }
+int AssetRegistry::loading_count(void) { int n = 0; for (int i = 0; i < nassets; ++i) n += assets[i].state == ASSET_LOADING || assets[i].reload_lod; return n; }
 size_t AssetRegistry::cpu_bytes(void) { size_t s = 0; for (int i = 0; i < nassets; ++i) s += assets[i].cpu_bytes; return s; }
 size_t AssetRegistry::gpu_bytes(void) { size_t s = 0; for (int i = 0; i < nassets; ++i) s += assets[i].gpu_bytes; return s; }
 
@@ -317,6 +360,8 @@ int AssetRegistry::pick_lod(const asset_t *a, float d) {
 extern "C" {
 int      asset_registry_load(const char *manifest_path) { return mare::assets::registry().registry_load(manifest_path); }
 int      asset_register_desc(const char *desc_path) { return mare::assets::registry().register_desc(desc_path); }
+int      asset_register_city_override(const char *desc_path) { return mare::assets::registry().register_desc(desc_path, mare::assets::AssetRegistry::OverrideKind::City); }
+int      asset_register_ship_override(const char *desc_path) { return mare::assets::registry().register_desc(desc_path, mare::assets::AssetRegistry::OverrideKind::Ship); }
 int      asset_count(void) { return mare::assets::registry().count(); }
 asset_t *asset_at(int index) { return mare::assets::registry().at(index); }
 asset_t *asset_find(const char *name) { return mare::assets::registry().find(name); }

@@ -123,7 +123,7 @@ int AssetRegistry::asset_build_lod(asset_t *a, int li, gltf_model_t *m, const fl
                     if (t) { float tc[3]; asset_tex_sample(t, m->uv[src * 2], m->uv[src * 2 + 1], tc); for (int c = 0; c < 3; ++c) col[c] *= tc[c]; }
                 }
                 memcpy(o + 6, col, 12);
-                o[9] = mr.slot; o[10] = mr.rough; o[11] = mr.metal;
+                o[9] = d->uv_tex ? 0.f : mr.slot; o[10] = mr.rough; o[11] = mr.metal;
                 remap[src] = nv++;
             }
             L->idx[ni++] = (unsigned)remap[src];
@@ -324,6 +324,18 @@ int AssetRegistry::asset_build_models(asset_t *a, gltf_model_t *models, int *mod
         ok = asset_build_lod(a, i, &models[model_of[i]], lpivot, scale, tex, &ntex);
         if (ok) a->nlods++;
     }
+    if (ok && d->type == ASSET_SHIP_PART && !strncmp(d->role, "gun_", 4)) {
+        const asset_lod_t *L = &a->lod[0];
+        float front = a->bmin[0] + (a->bmax[0] - a->bmin[0]) * 0.08f;
+        float low = 1e30f, high = -1e30f;
+        for (int i = 0; L->verts && i < L->nverts; ++i) {
+            const float *v = &L->verts[i * ASSET_VERT_FLOATS];
+            if (v[0] <= front) { low = fminf(low, v[1]); high = fmaxf(high, v[1]); }
+        }
+        a->muzzle_ok = high >= low;
+        a->muzzle_y = a->muzzle_ok ? (low + high) * 0.5f : 0.f;
+        if (!a->muzzle_ok) { snprintf(a->error, sizeof a->error, "gun muzzle slice is empty"); ok = 0; }
+    }
     // 0.22.40: measure a ship hull's half-breadth by station and height from the built verts
     // (LOD 1 when the ladder has one - plenty of samples, a tenth of LOD 0's). The shipyard
     // fits the gun deck's silhouette and the battery's stations to THIS, not to a guess.
@@ -376,6 +388,33 @@ int AssetRegistry::asset_build_models(asset_t *a, gltf_model_t *models, int *mod
             }
             for (int l = 0; l < ASSET_SEC_NY; ++l) if (a->sec_x1[l] < a->sec_x0[l]) { a->sec_x0[l] = 0.f; a->sec_x1[l] = 0.f; }
             a->sec_ok = 1;
+            memset(a->deck_y, 0, sizeof a->deck_y);
+            for (int station = 0; station < ASSET_SEC_NX; ++station) {
+                float x = a->bmin[0] + ex * (station + .5f) / ASSET_SEC_NX, halfwidth = 0.f;
+                for (int l = 0; l < ASSET_SEC_NY; ++l) halfwidth = fmaxf(halfwidth, a->sec[station][l]);
+                const float lateral_samples[] = {0.55f, 0.35f, 0.72f, 0.15f, 0.85f};
+                for (float lateral : lateral_samples) {
+                    if (a->deck_y[station] > 0.f) break;
+                    for (int t = 0; t + 2 < L->nidx; t += 3) {
+                        const float *p = &L->verts[L->idx[t] * ASSET_VERT_FLOATS];
+                        const float *q = &L->verts[L->idx[t + 1] * ASSET_VERT_FLOATS];
+                        const float *r = &L->verts[L->idx[t + 2] * ASSET_VERT_FLOATS];
+                        float ux = q[0]-p[0], uy = q[1]-p[1], uz = q[2]-p[2];
+                        float vx = r[0]-p[0], vy = r[1]-p[1], vz = r[2]-p[2];
+                        float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+                        if (ny*ny < .55f * (nx*nx + ny*ny + nz*nz) || fabsf(ny) < 1e-12f) continue;
+                        for (int side = -1; side <= 1; side += 2) {
+                            float z = side * halfwidth * lateral;
+                            float a0 = ((x-p[0])*vz - (z-p[2])*vx) / -ny;
+                            float b0 = (ux*(z-p[2]) - uz*(x-p[0])) / -ny;
+                            if (a0 < 0.f || b0 < 0.f || a0+b0 > 1.f) continue;
+                            float y = p[1] + uy*a0 + vy*b0;
+                            if (lateral != .55f && y < a->bmin[1] + ey * .20f) continue;
+                            if (y > a->deck_y[station]) a->deck_y[station] = y;
+                        }
+                    }
+                }
+            }
         }
     }
     // 0.23.2 (uv_tex == 2): the first decoded base colour is the asset's albedo from here on -
@@ -421,6 +460,15 @@ int AssetRegistry::asset_build_models(asset_t *a, gltf_model_t *models, int *mod
 
 
 } // namespace mare::assets
+
+int asset_section_deck(const asset_t *a, float tx, float *y) {
+    if (!a || !a->sec_ok || !y || !std::isfinite(tx)) return 0;
+    float f = fminf(fmaxf(tx * ASSET_SEC_NX - .5f, 0.f), (float)(ASSET_SEC_NX - 1));
+    int lo = (int)f, hi = lo + 1 < ASSET_SEC_NX ? lo + 1 : lo;
+    if (a->deck_y[lo] <= 0.f || a->deck_y[hi] <= 0.f) return 0;
+    *y = a->deck_y[lo] + (a->deck_y[hi] - a->deck_y[lo]) * (f - lo);
+    return 1;
+}
 
 // 0.22.40: bilinear read of the measured half-breadth table (see asset.h). tx, ty in 0..1.
 float asset_section_halfw(const asset_t *a, float tx, float ty) {

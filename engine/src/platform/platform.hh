@@ -68,6 +68,7 @@ public:
 
     virtual bool should_close() const = 0;
     virtual void request_close() = 0;
+    virtual void cancel_close() {}                   // withdraw a close (the X button) the program wants to confirm first
     virtual void poll() = 0;                         // pump events, refresh input state
     virtual void swap() = 0;                         // present the back buffer
     virtual void make_current() = 0;                 // bind this window's context to this thread
@@ -95,6 +96,14 @@ public:
     // Read the front buffer back as 8-bit RGB, bottom-up rows flipped to top-down. Used by the
     // standalone sample and by any test that wants a picture without a screenshot tool.
     virtual bool capture_rgb(unsigned char *dst, int w, int h) = 0;
+
+    // How the window sits on its monitor: windowed (decorated, the rect it had last time it was
+    // windowed), borderless (undecorated, covering the monitor it is on) or exclusive fullscreen
+    // (the monitor's current video mode). Backends without a desktop leave these as no-ops.
+    enum DisplayMode { kWindowed = 0, kBorderless = 1, kFullscreen = 2 };
+    virtual void set_display_mode(int mode) { (void)mode; }
+    virtual int display_mode() const { return kWindowed; }
+    virtual void show() {}                           // map a window created with visible=false
 };
 
 // Defined by the backend target that is linked (mare_platform_glfw today). A program that links

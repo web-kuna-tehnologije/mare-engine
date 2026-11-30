@@ -35,11 +35,11 @@ size_t AssetRegistry::lod0_trimmed_bytes(void) { return lod_trimmed_bytes; }
 
 void AssetRegistry::upload_lod(asset_t *a, int lod) {
     if (!a || a->state != ASSET_LOADED || lod < 0 || lod >= a->nlods) return;
-    // Trimmed away to save memory and now wanted after all: pull the whole asset back in. The
-    // scene keeps drawing the coarser level it already has until the reload lands.
+    // Restore trimmed CPU data without discarding the coarser GPU meshes still being drawn.
     if (a->lod[lod].trimmed && !a->lod[lod].verts) {
+        if (a->reload_lod || (a->reload_failed & (1u << lod))) return;
         LOG_DEBUG("asset", "'%s' LOD %d was trimmed and is wanted again: reloading", a->desc.name, lod);
-        unload(a); request(a); return;
+        request(a, lod); return;
     }
     if (a->lod[lod].gpu || a->lod[lod].queued || !upload_hook) return;
     a->lod[lod].queued = 1;
@@ -51,11 +51,33 @@ void AssetRegistry::asset_stage_commit(void *p) {   // MAIN lane: publish the re
     asset_job_t *j = (asset_job_t *)p;
     asset_t *a = j->a, *t = &j->tmp;
     const asset_desc_t *d = &a->desc;
+    if (j->reload_lod >= 0) {
+        int l = j->reload_lod;
+        a->reload_lod = 0; a->stage = 0;
+        if (j->ok && l < t->nlods && t->lod[l].verts && t->lod[l].idx) {
+            a->lod[l] = t->lod[l];
+            t->lod[l].verts = nullptr; t->lod[l].idx = nullptr;
+            a->cpu_bytes += (size_t)a->lod[l].nverts * ASSET_VERT_FLOATS * sizeof(float) + (size_t)a->lod[l].nidx * sizeof(unsigned);
+            a->loaded_at = diag_now();
+            LOG_DEBUG("asset", "'%s' LOD %d restored without evicting resident meshes", d->name, l);
+            upload_lod(a, l);
+        } else {
+            a->reload_failed |= 1u << l;
+            snprintf(a->error, sizeof a->error, "LOD %d restore failed: %.220s", l, t->error[0] ? t->error : "missing geometry");
+            LOG_ERROR("asset", "'%s': %s; retaining resident LODs", d->name, a->error);
+        }
+        asset_images_free(t);
+        for (int i = 0; i < ASSET_MAX_LODS; ++i) { free(t->lod[i].verts); free(t->lod[i].idx); }
+        free(j);
+        return;
+    }
     memcpy(a->lod, t->lod, sizeof a->lod); a->nlods = t->nlods;
     a->scale = t->scale; memcpy(a->bmin, t->bmin, sizeof a->bmin); memcpy(a->bmax, t->bmax, sizeof a->bmax); a->radius = t->radius;
     a->coll_radius = t->coll_radius; memcpy(a->coll_half, t->coll_half, sizeof a->coll_half);
+    a->muzzle_y = t->muzzle_y; a->muzzle_ok = t->muzzle_ok;
     a->cpu_bytes = t->cpu_bytes; memcpy(a->error, t->error, sizeof a->error);
     memcpy(a->sec, t->sec, sizeof a->sec); memcpy(a->sec_x0, t->sec_x0, sizeof a->sec_x0); memcpy(a->sec_x1, t->sec_x1, sizeof a->sec_x1); a->sec_ok = t->sec_ok;
+    memcpy(a->deck_y, t->deck_y, sizeof a->deck_y);
     memcpy(a->img_src, t->img_src, sizeof a->img_src); a->img_src_index = t->img_src_index;   // 0.23.7 (478): where the embedded map came from   // 0.22.40: the measured half-breadth table
     a->albedo = t->albedo; a->normal = t->normal; a->desc.uv_tex = t->desc.uv_tex;   // 0.23.2: the kept images, and whether the LODs carry UVs
     a->load_ms = (diag_now() - j->t0) * 1000; a->loaded_at = diag_now(); a->stage = 0;
@@ -113,11 +135,13 @@ void AssetRegistry::asset_stage_read(void *p) {     // IO lane: pull every disti
     jobs_submit(JOB_LANE_DECODE, asset_stage_build, j, 0);
 }
 
-void AssetRegistry::request(asset_t *a) {
-    if (!a || a->state != ASSET_UNLOADED) return;
+void AssetRegistry::request(asset_t *a, int reload_lod) {
+    if (!a) return;
+    if (reload_lod < 0) { if (a->state != ASSET_UNLOADED) return; }
+    else if (a->state != ASSET_LOADED || a->reload_lod || reload_lod >= a->nlods) return;
     const asset_desc_t *d = &a->desc;
     asset_job_t *j = (asset_job_t *)calloc(1, sizeof *j);
-    j->a = a; j->tmp.desc = *d; j->t0 = diag_now(); j->ok = 1;
+    j->a = a; j->tmp.desc = *d; j->t0 = diag_now(); j->ok = 1; j->reload_lod = reload_lod;
     // each distinct file once (LODs by node name share one GLB)
     for (int i = 0; i < d->nlods; ++i) {
         j->model_of[i] = -1;
@@ -137,8 +161,9 @@ void AssetRegistry::request(asset_t *a) {
         }
         j->model_of[i] = j->nfiles++;
     }
-    a->error[0] = 0; a->cpu_bytes = 0; a->nlods = 0;
-    a->state = ASSET_LOADING; a->stage = 1;
+    if (reload_lod >= 0) a->reload_lod = reload_lod + 1;
+    else { a->error[0] = 0; a->cpu_bytes = 0; a->nlods = 0; a->state = ASSET_LOADING; }
+    a->stage = 1;
     // No join counter: the chain is fire-and-forget and the state flips on the MAIN lane. A
     // blocking caller (asset_load) helps the pool until it sees the state change.
     jobs_submit(JOB_LANE_IO, asset_stage_read, j, 0);
@@ -147,7 +172,7 @@ void AssetRegistry::pipeline_counts(int *io, int *decode, int *commit, int *uplo
     int c[4] = { 0, 0, 0, 0 }, up = 0;
     for (int i = 0; i < nassets; ++i) {
         const asset_t *a = &assets[i];
-        if (a->state == ASSET_LOADING) c[(unsigned)a->stage < 4 ? a->stage : 0]++;
+        if (a->state == ASSET_LOADING || a->reload_lod) c[(unsigned)a->stage < 4 ? a->stage : 0]++;
         else if (a->state == ASSET_LOADED && upload_hook) for (int l = 0; l < a->nlods; ++l) if (!a->lod[l].gpu) { up++; break; }
     }
     if (io) *io = c[1]; if (decode) *decode = c[2]; if (commit) *commit = c[3]; if (upload) *upload = up;
@@ -179,11 +204,11 @@ void asset_images_free(asset_t *a) {
 }
 
 void AssetRegistry::unload(asset_t *a) {   // CPU data only: GPU meshes are owned and reclaimed by the renderer
-    while (a->state == ASSET_LOADING) jobs_help();
+    while (a->state == ASSET_LOADING || a->reload_lod) jobs_help();
     asset_images_free(a);
     for (int i = 0; i < ASSET_MAX_LODS; ++i) { free(a->lod[i].verts); free(a->lod[i].idx); }
     memset(a->lod, 0, sizeof a->lod);
-    a->nlods = 0; a->cpu_bytes = 0; a->gpu_bytes = 0; a->state = ASSET_UNLOADED; a->error[0] = 0;
+    a->nlods = 0; a->cpu_bytes = 0; a->gpu_bytes = 0; a->state = ASSET_UNLOADED; a->error[0] = 0; a->reload_failed = 0;
     asset_gen++;   // an asset going away invalidates the same caches a loaded one does (towns fall back to boxes)
 }
 void AssetRegistry::lod0_trim(double idle_s) {

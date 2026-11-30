@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 
 extern "C" {
 #include "textures.h"
@@ -22,8 +23,7 @@ extern "C" {
 #include "../../../ext/ext-image/ext-image/3rd/stb_image.h"
 #endif
 
-#define TEX_SOURCED_IDLE 240u   // 0.23.7: frames (~2-4 s) a sourced map must sit unused before it may be evicted
-#define TEX_MAX 128   // 0.22.40: the 12-class hull albedo + normal maps alone are 22 entries; 32 overflowed in battle and the late hulls drew their UVs as colour
+#define TEX_IDLE_FRAMES 240u   // protect recently drawn maps while other passes stream assets
 
 namespace mare::engine::render {
 
@@ -47,9 +47,10 @@ private:
         texture_source_fn source; void *source_user;   // 0.23.7 (478): pixels that can be produced again
         int    regenerated;                     // times the source brought it back
     } texstream_t;
-    texstream_t texs[TEX_MAX]; int ntexs = 0;
+    // Streaming jobs retain entry pointers while the render thread registers more maps.
+    std::deque<texstream_t> texs; int ntexs = 0;
     size_t vram_bytes_ = 0;      // 0.23.4 (row 447): what this cache has put on the GPU
-    size_t budget_ = 0;          // 0 until first use: MARE_TEX_BUDGET_MB, else 512 MB
+    size_t budget_ = 0;          // 0 until first use: MARE_TEX_BUDGET_MB, else 2048 MB
     unsigned frame_ = 1;         // the frame counter the LRU orders by
     int    evictions_ = 0;
     int    stuck_said_ = 0;
@@ -92,7 +93,7 @@ public:
     size_t budget() {
         if (!budget_) {
             const char *e = getenv("MARE_TEX_BUDGET_MB");
-            budget_ = (size_t)(e ? atoi(e) : 512) * 1024u * 1024u;
+            budget_ = (size_t)(e ? atoi(e) : 2048) * 1024u * 1024u;
             if (budget_ < 16u * 1024u * 1024u) budget_ = 16u * 1024u * 1024u;
         }
         return budget_;
@@ -106,7 +107,7 @@ public:
     }
     // 0.23.5 (todo 447): give the least recently used textures back to the driver until the
     // cache is inside its budget again. `keep` is the one just uploaded - evicting it would be
-    // a loop. A texture nothing has drawn this frame is fair game; an evicted handle reloads
+    // a loop. A texture unused for TEX_IDLE_FRAMES is fair game; an evicted handle reloads
     // (a path) or waits for its owner to upload it again (pixels), which is why the entry
     // stays and only the GPU object goes.
     void evict_to_budget(const texstream_t *keep) {
@@ -114,20 +115,18 @@ public:
         while (vram_bytes_ > budget()) {
             int victim = -1;
             unsigned oldest = ~0u;
-            // 0.23.7 (478): two passes. A sourced map (an asset's embedded albedo/normal) costs a
-            // GLB re-read and a decode to bring back, so it is only taken once nothing has drawn it
-            // for TEX_SOURCED_IDLE frames, and only after every idle file-backed texture is gone -
-            // otherwise a budget smaller than one frame's working set rebuilds hull maps every frame.
+            // Protect recently used maps across passes: opaque uploads run before the sea
+            // has had a chance to mark its textures as used this frame.
             for (int pass = 0; pass < 2 && victim < 0; ++pass)
             for (int i = 0; i < ntexs; ++i) {
                 texstream_t *t = &texs[i];
                 if (t == keep || t->state != TEX_READY || t->evicted || !t->gpu_bytes) continue;
                 if (!t->reloadable) continue;                   // nothing could bring it back
-                if (t->last_frame >= frame_) continue;          // used this frame: leave it
-                if (t->source && (pass == 0 || frame_ - t->last_frame < TEX_SOURCED_IDLE)) continue;
+                if (frame_ - t->last_frame < TEX_IDLE_FRAMES) continue;
+                if (t->source && pass == 0) continue;
                 if (t->last_frame < oldest) { oldest = t->last_frame; victim = i; }
             }
-            if (victim < 0) {                                    // nothing evictable is older than this frame
+            if (victim < 0) {
                 if (!stuck_said_) {
                     stuck_said_ = 1;
                     size_t pinned = 0;
@@ -198,8 +197,8 @@ void Textures::tex_stage_read(void *p) {       // IO
 
 int Textures::request(const char *path, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap) {
     for (int i = 0; i < ntexs; ++i) if (!strcmp(texs[i].path, path)) return i;
-    if (ntexs >= TEX_MAX) { LOG_WARN("gfx", "texture table full (%d): %s", TEX_MAX, path); return -1; }
-    texstream_t *t = &texs[ntexs];
+    texs.emplace_back();
+    texstream_t *t = &texs.back();
     memset(t, 0, sizeof *t);
     snprintf(t->path, sizeof t->path, "%s", path);
     t->fmt = fmt; t->filter = filter; t->wrap = wrap; t->state = TEX_LOADING; t->t0 = diag_now();
@@ -210,9 +209,9 @@ int Textures::request(const char *path, rhi_format_t fmt, rhi_filter_t filter, r
 int Textures::from_pixels(const char *key, int w, int h, const unsigned char *rgb, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap,
                           texture_source_fn source, void *user) {
     for (int i = 0; i < ntexs; ++i) if (!strcmp(texs[i].path, key)) return i;
-    if (ntexs >= TEX_MAX) { LOG_WARN("gfx", "texture table full (%d): %s", TEX_MAX, key); return -1; }
     if (!rgb || w <= 0 || h <= 0) return -1;
-    texstream_t *t = &texs[ntexs];
+    texs.emplace_back();
+    texstream_t *t = &texs.back();
     memset(t, 0, sizeof *t);
     snprintf(t->path, sizeof t->path, "%s", key);
     t->fmt = fmt; t->filter = filter; t->wrap = wrap; t->t0 = diag_now(); t->w = w; t->h = h;

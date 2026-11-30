@@ -31,6 +31,22 @@ extern "C" {
 
 namespace mare::engine::render {
 
+namespace {
+class TextureBindingScope {
+    GLint binding_ = 0, unpack_alignment_ = 4;
+public:
+    TextureBindingScope() {
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding_);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack_alignment_);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    }
+    ~TextureBindingScope() {
+        glBindTexture(GL_TEXTURE_2D, (GLuint)binding_);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_alignment_);
+    }
+};
+}
+
 // Anisotropic filtering (DESIGN_VISUAL.md step 2). Everything in this game is seen at a
 // grazing angle: the sea stretches to the horizon, roofs and roads lie almost edge-on under a
 // 12-28 degree camera. Trilinear filtering picks one mip level per pixel from the *largest*
@@ -69,6 +85,7 @@ public:
     float anisotropy_max() { return rhi_aniso_max; }
     void set_anisotropy(float level) {
     if (rhi_aniso_max < 2.f) return;
+    TextureBindingScope binding;
     rhi_aniso = clampf(level, 1.f, rhi_aniso_max);
     for (int i = 0; i < rhi_aniso_ntex; ++i) {
         glBindTexture(GL_TEXTURE_2D, rhi_aniso_tex[i]);
@@ -188,7 +205,7 @@ void target_snapshot(const rhi_target_t *t, rhi_texture_t *dst) {
 void target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) {
     if (!t->depth.id) return;
     if (dst->id && (dst->w != t->w || dst->h != t->h)) { glDeleteTextures(1, &dst->id); rhi_mem.textures -= (size_t)dst->w * dst->h * format_bpp(dst->fmt); rhi_mem.ntextures--; dst->id = 0; }
-    if (!dst->id) *dst = texture_make(t->w, t->h, RHI_FMT_DEPTH24, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, 0);
+    if (!dst->id) *dst = texture_make(t->w, t->h, RHI_FMT_DEPTH24, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, 0);
     glActiveTexture(GL_TEXTURE0 + 7); glBindTexture(GL_TEXTURE_2D, dst->id);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, t->w, t->h);
 }
@@ -411,6 +428,7 @@ static void gl_format(rhi_format_t fmt, GLint *internal, GLenum *format, GLenum 
 }
 
 rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap, const void *data) {
+    TextureBindingScope binding;
     rhi_texture_t t = { .w = w, .h = h, .fmt = fmt };
     GLint internal; GLenum format, type; gl_format(fmt, &internal, &format, &type);
     GLint wr = wrap == RHI_WRAP_REPEAT ? GL_REPEAT : GL_CLAMP_TO_EDGE;
@@ -433,11 +451,13 @@ rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, 
     return t;
 }
 void texture_update(rhi_texture_t *t, const void *data) {
+    TextureBindingScope binding;
     GLint internal; GLenum format, type; gl_format(t->fmt, &internal, &format, &type);
     glBindTexture(GL_TEXTURE_2D, t->id);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, format, type, data);
 }
 void texture_update_rect(rhi_texture_t *t, int x, int y, int w, int h, const void *data) {
+    TextureBindingScope binding;
     GLint internal; GLenum format, type; gl_format(t->fmt, &internal, &format, &type);
     glBindTexture(GL_TEXTURE_2D, t->id);
     glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, format, type, data);
@@ -527,9 +547,11 @@ void geometry_instances(rhi_geometry_t *g, const void *data, int n) {
     glBindBuffer(GL_ARRAY_BUFFER, g->ibo);
     if (n > g->inst_capacity) {
         rhi_mem.buffers -= (size_t)g->inst_capacity * g->inst_stride;
-        g->inst_capacity = n * 2; glBufferData(GL_ARRAY_BUFFER, (size_t)g->inst_capacity * g->inst_stride, 0, GL_STREAM_DRAW);
+        g->inst_capacity = n * 2;
         rhi_mem.buffers += (size_t)g->inst_capacity * g->inst_stride;
     }
+    // Replace the store before writing: the previous frame may still be reading it.
+    glBufferData(GL_ARRAY_BUFFER, (size_t)g->inst_capacity * g->inst_stride, 0, GL_STREAM_DRAW);
     glBufferSubData(GL_ARRAY_BUFFER, 0, (size_t)n * g->inst_stride, data);
     rhi_stats.upload_bytes += (size_t)n * g->inst_stride;
 }

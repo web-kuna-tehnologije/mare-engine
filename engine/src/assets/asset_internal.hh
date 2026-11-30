@@ -58,6 +58,7 @@ typedef struct asset_job_t {
     unsigned char *bytes[ASSET_MAX_LODS]; size_t size[ASSET_MAX_LODS];
     double   t0;
     int      ok;
+    int      reload_lod;                  // -1 for a normal load
 } asset_job_t;
 
 
@@ -66,13 +67,14 @@ namespace mare::assets {
 class AssetRegistry {
 public:
     int      registry_load(const char *manifest_path);
-    int      register_desc(const char *desc_path);
+    enum class OverrideKind { None, City, Ship };
+    int      register_desc(const char *desc_path, OverrideKind kind = OverrideKind::None);
     int      count(void);
     asset_t *at(int index);
     asset_t *find(const char *name);
     asset_t *get_role(asset_type_t type, const char *role);
     asset_t *get(const char *name);
-    void     request(asset_t *a);
+    void     request(asset_t *a, int reload_lod = -1);
     int      request_all(void);
     int      load(asset_t *a);
     void     unload(asset_t *a);

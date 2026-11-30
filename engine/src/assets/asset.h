@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define ASSET_MAX          256
+#define ASSET_MAX          512
 #define ASSET_MAX_LODS     6      // LOD0..LOD5 (tools/meshy_import.py); the selector allows one more level for the icon
 #define ASSET_MAX_MATRULES 8
 #define ASSET_PATH         256
@@ -77,6 +77,8 @@ typedef struct asset_desc_t {
     int uv_tex;                           // 0 bake the base colour into vertex colours (props, buildings)
                                           // 1 0.22.39 ("uv_textures": true): keep UVs in the colour channel; albedo.png / normal.png beside the descriptor are sampled live
                                           // 2 0.23.2 (embedded): keep UVs, keep the glTF's own base-colour image on the asset (asset_t.albedo) and derive a normal map from it (asset_t.normal); the renderer uploads both. The default for ship and ship_part when the mesh carries a texture - the v1 scans do
+    int surface_maps;                     // sidecar surface.png: roughness, metallic, AO, height (linear RGBA)
+    float depth_scale;                    // UV relief amplitude, bounded to 0..0.02; zero disables parallax
 } asset_desc_t;
 
 // 0.23.2: an image the asset carries for the renderer to upload - the embedded base colour the
@@ -109,13 +111,16 @@ typedef struct asset_t {
     asset_lod_t   lod[ASSET_MAX_LODS]; int nlods;
     float scale;                          // final model->world factor
     float bmin[3], bmax[3], radius;       // normalised bounds (LOD 0) and bounding-sphere radius about the pivot
+    float muzzle_y; int muzzle_ok;       // gun_* -X muzzle axis, retained after CPU vertex upload/free
     float coll_radius, coll_half[3];      // collision shape, derived when the descriptor leaves them 0
     size_t cpu_bytes;                     // vertex + index memory held on the CPU
     size_t gpu_bytes;                     // what the renderer uploaded (asset_lod_t.gpu set by scene.c)
     double load_ms;
     double loaded_at;                     // diag_now() when it reached ASSET_LOADED (the trim's clock)
     int    stage;                         // while LOADING, which lane holds it: 1 IO read, 2 DECODE build, 3 MAIN commit pending (dashboard only, written by the stage that finishes)
-    int    tex_handle[2];                 // uv_tex: renderer texture cache handles (albedo, normal), 0 = not requested yet, -1 failed (scene.cc)
+    int    reload_lod;                    // 1 + a trimmed LOD being restored; coarse GPU meshes remain drawable
+    unsigned reload_failed;               // failed restore bits; do not retry every frame until unload
+    int    tex_handle[3];                 // albedo, normal, optional packed surface; zero = not requested
     asset_image_t albedo, normal;         // uv_tex == 2: the embedded base colour and the derived normal map, until the renderer takes them
     char   img_src[ASSET_PATH];           // 0.23.7 (478): the file and image index the embedded albedo was decoded from,
     int    img_src_index;                 //   so an evicted map can be produced again (asset_reload_image)
@@ -134,6 +139,7 @@ typedef struct asset_t {
 #define ASSET_SEC_NY 24
     float  sec[ASSET_SEC_NX][ASSET_SEC_NY];
     float  sec_x0[ASSET_SEC_NY], sec_x1[ASSET_SEC_NY];
+    float  deck_y[ASSET_SEC_NX];           // highest inboard horizontal surface at each station; zero when absent
     int    sec_ok;
     char  error[256];
 } asset_t;
@@ -141,6 +147,11 @@ typedef struct asset_t {
 // registry
 int      asset_registry_load(const char *manifest_path);   // registers every descriptor listed; returns count (0 + log on error)
 int      asset_register_desc(const char *desc_path);       // one descriptor file; returns index or -1
+// Startup-only building/prop override. Validates all referenced files before replacing an
+// unloaded descriptor of the same name/type/role. Never replaces loading or resident data.
+int      asset_register_city_override(const char *desc_path);
+// Same startup-only safeguards, restricted to ships and ship parts.
+int      asset_register_ship_override(const char *desc_path);
 int      asset_count(void);
 asset_t *asset_at(int index);
 asset_t *asset_find(const char *name);                     // registered asset, loaded or not
@@ -163,8 +174,9 @@ void     asset_upload_lod(asset_t *a, int lod);
 // Free the CPU copy of any LOD that has sat un-uploaded for `idle_s` seconds of wall clock.
 // An imported LOD 0 is the original scan - tens of MB per asset, hundreds across a fleet - and
 // most of them are never drawn in a session, because LOD 0 only shows when an object fills the
-// screen. A trimmed LOD is reloaded (the whole asset is re-requested) the moment something
-// picks it, so this costs a stream-in, never the level itself. Call once every few seconds.
+// screen. A trimmed LOD is restored through the load pipeline when picked, without evicting
+// the resident GPU ladder. Failed restores log once and retry only after unload.
+// Call once every few seconds.
 void     asset_lod0_trim(double idle_s);
 size_t   asset_lod0_trimmed_bytes(void);   // freed this session (dashboard)
 void     asset_free_cpu(asset_t *a, int lod);              // renderer: drop the CPU copy after upload
@@ -183,6 +195,7 @@ float    asset_section_halfw(const asset_t *a, float tx, float ty);   // 0.22.40
 // it re-reads and re-parses one GLB, for the rare map the texture cache gave back and is asked for again.
 unsigned char *asset_reload_image(const asset_t *a, int which, int *w, int *h);
 float    asset_section_slice(const asset_t *a, float tx, float ty);   // 0.23.6: the exact slice, no fallback - 0 outside the hull at that height (decks)
+int      asset_section_deck(const asset_t *a, float tx, float *y);    // measured weather deck, retained after CPU upload/free
 int      asset_section_extent(const asset_t *a, float ty, float *x0, float *x1);   // 0.23.6: fore-and-aft extent of the slice at ty (0..1 along +x); 0 when none
 int      asset_contains_xz(const asset_t *a, float ax, float az, float heading, float px, float pz);   // is world point (px,pz) inside the instance's footprint?
 

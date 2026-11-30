@@ -74,6 +74,7 @@ public:
     // Register the asset stores the way the game always has - the extra manifest first (it
     // registers on top), then the store manifest - and say WHICH store, every run. Returns the
     // number of assets registered; `store_count` / `extra_count` split it when wanted.
+    // Local city/ship overrides are resolved here too, before either client requests data.
     int open_asset_stores(int *store_count = nullptr, int *extra_count = nullptr);
 
 private:

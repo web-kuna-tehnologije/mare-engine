@@ -11,8 +11,20 @@ int resolve_disc_contact(BodyRef A, float ax, float az, float ar,
     ContactResult r;
     float nx = bx - ax, nz = bz - az;
     float d2 = nx * nx + nz * nz, sum = ar + br;
-    if (d2 >= sum * sum || d2 < 1e-9f) { if (out) *out = r; return 0; }
-    float d = sqrtf(d2); nx /= d; nz /= d;
+    if (d2 >= sum * sum) { if (out) *out = r; return 0; }
+    float d = sqrtf(d2);
+    if (d > 1e-5f) { nx /= d; nz /= d; }
+    else {
+        nx = *B.x - *A.x; nz = *B.z - *A.z;
+        float n = sqrtf(nx * nx + nz * nz);
+        if (n > 1e-5f) { nx /= n; nz /= n; }
+        else {
+            nx = *A.vx - *B.vx; nz = *A.vz - *B.vz;
+            n = sqrtf(nx * nx + nz * nz);
+            if (n > 1e-5f) { nx /= n; nz /= n; }
+            else { nx = 1.f; nz = 0.f; }
+        }
+    }
     float pen = sum - d;
     r.touched = 1;
     float inv_sum = A.inv_m + B.inv_m;
@@ -23,6 +35,7 @@ int resolve_disc_contact(BodyRef A, float ax, float az, float ar,
     *B.x += nx * corr * B.inv_m; *B.z += nz * corr * B.inv_m;
     // the contact point and the arms from each centre
     float cxp = ax + nx * ar, czp = az + nz * ar;
+    r.x = cxp; r.z = czp; r.nx = nx; r.nz = nz;
     float r1x = cxp - *A.x, r1z = czp - *A.z, r2x = cxp - *B.x, r2z = czp - *B.z;
     // velocity of the contact point on each body (v + w x r, in 2D)
     float v1x = *A.vx - *A.yr * r1z, v1z = *A.vz + *A.yr * r1x;

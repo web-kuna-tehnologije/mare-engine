@@ -33,6 +33,8 @@ struct ContactResult {
     int   impulse = 0;           // ... and were closing, so an impulse was applied
     float closing = 0.f;         // closing speed at the contact (>0 when impulse)
     float jn = 0.f, jt = 0.f;    // normal and tangential impulse applied
+    float x = 0.f, z = 0.f;     // contact point, in world coordinates
+    float nx = 0.f, nz = 0.f;   // unit normal from A to B
 };
 
 // called once a closing contact has had its normal impulse and before friction is applied -

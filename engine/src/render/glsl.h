@@ -34,7 +34,7 @@ extern "C" {
 // uniform names declared by common/light.glsl, to append to a pipeline's uniform list
 #define GLSL_LIGHT_UNIFORMS \
     "u_sun", "u_suncol", "u_ambsky", "u_ambgnd", "u_shadowmap", \
-    "u_shadowvp0", "u_shadowvp1", "u_shadowvp2", "u_shadowsplit", "u_shadow_on", "u_shadow_texel", "u_shadow_wtexel", "u_shadow_debug", "u_fog", "u_cloud"
+    "u_shadowvp0", "u_shadowvp1", "u_shadowvp2", "u_shadowsplit", "u_shadow_viewdepth", "u_shadow_on", "u_shadow_texel", "u_shadow_wtexel", "u_shadow_debug", "u_fog", "u_cloud"
 
 #ifdef __cplusplus
 }

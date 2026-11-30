@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 #include <memory>
 
@@ -141,6 +142,56 @@ int EngineContext::open_asset_stores(int *store_count, int *extra_count) {
     LOG_INFO("asset", "asset store %s%s", asset_root(), getenv("MARE_ASSETS") ? " (MARE_ASSETS)" : "");
     char manifest[512]; snprintf(manifest, sizeof manifest, "%s/manifest.json", asset_root());
     n_store = asset_registry_load(manifest);
+    namespace fs = std::filesystem;
+    for (int domain = 0; domain < 2; ++domain) {
+        const char *label = domain ? "ship" : "city";
+        const char *override_env = getenv(domain ? "MARE_SHIP_ASSETS" : "MARE_CITY_ASSETS");
+        const char *dirs[] = { override_env, domain ? "build/ship_refit" : "build/city_lods",
+                              domain ? "../ship_refit" : "../city_lods", domain ? "ship_refit" : "city_lods" };
+        for (const char *dir : dirs) {
+            if (!dir || !*dir) continue;
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) {
+                if (override_env && dir == override_env) LOG_WARN("asset", "%s asset directory not found: %s", label, dir);
+                if (override_env) break;
+                continue;
+            }
+            int added = 0, replaced = 0;
+            fs::directory_iterator it(dir, ec), end;
+            for (; !ec && it != end; it.increment(ec)) {
+                if (!it->is_directory(ec)) continue;
+                std::string name = it->path().filename().string();
+                const bool existing = asset_find(name.c_str()) != nullptr;
+                fs::path desc = it->path() / (name + ".asset.json");
+                if (fs::is_regular_file(desc, ec) &&
+                    (domain ? asset_register_ship_override(desc.string().c_str()) : asset_register_city_override(desc.string().c_str())) >= 0) {
+                    if (existing) ++replaced; else ++added;
+                }
+                if (ec == std::errc::no_such_file_or_directory) ec.clear();
+            }
+            if (ec) LOG_ERROR("asset", "cannot enumerate %s asset directory %s: %s", label, dir, ec.message().c_str());
+            LOG_INFO("asset", "%s assets: %d additional, %d replaced descriptors from %s", label, added, replaced, dir);
+            break;
+        }
+    }
+    if (!getenv("MARE_SHIP_ASSETS")) {
+      for (const char *generation : {"gen1_runtime", "gen2_runtime"}) {
+        const fs::path fitted_dirs[] = {
+            fs::path("game/assets/ships") / generation, fs::path("../../game/assets/ships") / generation,
+            fs::path(asset_root()) / "ships" / generation
+        };
+        for (const auto &dir : fitted_dirs) {
+            const fs::path manifest_path = dir / "manifest.json";
+            if (FILE *file = fopen(manifest_path.string().c_str(), "rb")) {
+                fclose(file);
+                const int count = asset_registry_load(manifest_path.string().c_str());
+                if (count <= 0) LOG_ERROR("asset", "cannot load fitted %s manifest %s", generation, manifest_path.string().c_str());
+                else LOG_INFO("asset", "fitted %s fleet: %d parts from %s", generation, count, manifest_path.string().c_str());
+                break;
+            }
+      }
+        }
+    }
     stores_opened_ = true;
     if (store_count) *store_count = n_store;
     if (extra_count) *extra_count = n_extra;

@@ -35,7 +35,7 @@ void   texture_size(int handle, int *w, int *h);
 // handle again reloads or re-uploads it. A frame marks what it used with texture_frame_begin.
 size_t texture_vram_bytes(void);
 void   texture_frame_begin(void);               // once a frame, before anything binds
-void   texture_set_budget(size_t bytes);        // 0 = the default (MARE_TEX_BUDGET_MB or 512 MB)
+void   texture_set_budget(size_t bytes);        // 0 = the default (MARE_TEX_BUDGET_MB or 2048 MB)
 int    texture_evictions(void);                 // how many have been given back this session
 void   texture_shutdown(void);                  // 0.23.7: leaving - streams in flight free their buffers and never touch GL again
 

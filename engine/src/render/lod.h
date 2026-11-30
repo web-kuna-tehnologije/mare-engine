@@ -72,6 +72,24 @@ unsigned lod_key(int kind, int id, int sub);                      // stable per-
 // `nbudget` thresholds (from the finest end) are scaled by the director's budget. Pass 0 to opt
 // out: a mesh-to-icon hand-over is never budgeted, or a town would blink out under load.
 lod_pick_t lod_select(unsigned key, const float *thr, int n, float px, int nbudget);
+// Map a pick to resident meshes at or coarser than each requested level. A lone resident
+// mesh stays opaque; an empty mask returns lod == -1. Bit i marks resident level i.
+lod_pick_t lod_resident_pick(const lod_pick_t *pick, unsigned resident_mask, int n);
+// For mismatched solid silhouettes, keep exactly one opaque level at the fade midpoint.
+lod_pick_t lod_opaque_pick(lod_pick_t pick);
+// Coarsen a resident level to save `excess` triangles, or as much as residency permits.
+// Equal/more expensive levels and empty meshes never qualify. Never removes an instance.
+int lod_budget_level(int current, const int *triangles, unsigned resident_mask, int n, long long excess);
+typedef struct lod_budget_item_t {
+    int level, n;
+    unsigned resident_mask;
+    int triangles[LOD_MAX_LEVELS];
+    float pixels;
+    int previous;                 // previous allocated level; biases the step queue against churn
+} lod_budget_item_t;
+// Spend reductions one resident step at a time, in increasing projected geometric error.
+// Mutates levels only; returns the actual total, including an unavoidable coarse floor.
+long long lod_budget_fit(lod_budget_item_t *items, int count, long long budget);
 // Helpers to turn a pick into draw parameters:
 float lod_dither(const lod_pick_t *p, int level);   // inst_t.dither for drawing `level`: 0 opaque, +t fading out, -t fading in
 float lod_weight(const lod_pick_t *p, int level);   // 0..1 visibility of `level` (icon alpha)

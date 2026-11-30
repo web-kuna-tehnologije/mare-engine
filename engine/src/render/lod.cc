@@ -1,8 +1,11 @@
 // mare::engine::render::Lod (see lod.h): LOD selection. Pure math and a hash table: no GL, no
 // camera, so asset_test can drive it headlessly.
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <queue>
+#include <vector>
 
 extern "C" {
 #include "lod.h"
@@ -197,6 +200,68 @@ float lod_px(float radius, float dist) { return mare::engine::render::lod().pixe
 float lod_px_ref(float radius, float dist) { return mare::engine::render::lod().pixels_ref(radius, dist); }
 unsigned lod_key(int kind, int id, int sub) { return mare::engine::render::lod().key(kind, id, sub); }
 lod_pick_t lod_select(unsigned key, const float *thr, int n, float px, int nbudget) { return mare::engine::render::lod().select(key, thr, n, px, nbudget); }
+lod_pick_t lod_resident_pick(const lod_pick_t *pick, unsigned resident_mask, int n) {
+    if (n > LOD_MAX_LEVELS) n = LOD_MAX_LEVELS;
+    int use[2] = { -1, -1 };
+    const int wanted[2] = { pick->lod, pick->lod2 };
+    for (int pass = 0; pass < 2; ++pass)
+        if (wanted[pass] >= 0)
+            for (int l = wanted[pass]; l < n; ++l)
+                if (resident_mask & (1u << l)) { use[pass] = l; break; }
+    if (use[0] < 0) return { use[1], -1, 0.f };
+    if (use[1] < 0 || use[0] == use[1]) return { use[0], -1, 0.f };
+    return { use[0], use[1], pick->t };
+}
+lod_pick_t lod_opaque_pick(lod_pick_t pick) {
+    if (pick.lod2 >= 0) return { pick.t < 0.5f ? pick.lod : pick.lod2, -1, 0.f };
+    return pick;
+}
+int lod_budget_level(int current, const int *triangles, unsigned resident_mask, int n, long long excess) {
+    int best = current;
+    for (int l = current + 1; l < n && excess > 0; ++l) {
+        if (!(resident_mask & (1u << l)) || triangles[l] <= 0 || triangles[l] >= triangles[best]) continue;
+        best = l;
+        if ((long long)triangles[current] - triangles[best] >= excess) break;
+    }
+    return best;
+}
+long long lod_budget_fit(lod_budget_item_t *items, int count, long long budget) {
+    struct step_t { int item, level; float error; };
+    struct less_t {
+        bool operator()(const step_t &a, const step_t &b) const {
+            return a.error != b.error ? a.error > b.error : a.item > b.item;
+        }
+    };
+    std::priority_queue<step_t, std::vector<step_t>, less_t> steps;
+    auto enqueue = [&](int i) {
+        const lod_budget_item_t &item = items[i];
+        int next = lod_budget_level(item.level, item.triangles, item.resident_mask, item.n, 1);
+        if (next != item.level)
+            steps.push({ i, next, item.pixels / sqrtf((float)item.triangles[next]) *
+                (next <= item.previous ? 0.8f : 1.f) });
+    };
+    long long total = 0;
+    for (int i = 0; i < count; ++i) total += items[i].triangles[items[i].level];
+    if (total <= budget) return total;
+    // An unreachable limit would otherwise drain every object - the house beside the camera
+    // included - to its silhouette. Keep the floor plus a quarter budget of foreground detail.
+    long long floor = 0;
+    for (int i = 0; i < count; ++i) {
+        const lod_budget_item_t &item = items[i];
+        floor += item.triangles[lod_budget_level(item.level, item.triangles, item.resident_mask, item.n, LLONG_MAX)];
+    }
+    if (floor > budget) budget = floor + budget / 4;
+    if (total <= budget) return total;
+    for (int i = 0; i < count; ++i) enqueue(i);
+    while (total > budget && !steps.empty()) {
+        step_t step = steps.top(); steps.pop();
+        lod_budget_item_t &item = items[step.item];
+        total -= item.triangles[item.level] - item.triangles[step.level];
+        item.level = step.level;
+        enqueue(step.item);
+    }
+    return total;
+}
 float lod_dither(const lod_pick_t *p, int level) { return mare::engine::render::lod().dither(p, level); }
 float lod_weight(const lod_pick_t *p, int level) { return mare::engine::render::lod().weight(p, level); }
 int   lod_draws(const lod_pick_t *p, int level) { return mare::engine::render::lod().draws(p, level); }

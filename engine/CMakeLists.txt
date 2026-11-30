@@ -32,6 +32,14 @@ set(MARE_ENGINE_CXX
     src/assets/asset_import.cc
     src/assets/asset_stream.cc
     src/physics/rigid2d.cc
+    src/physics/naval/naval_physics.cc
+    src/physics/naval/naval_damage.cc
+    src/physics/naval/naval_wreckage.cc
+    src/audio/spatial_audio.cc
+    src/audio/sound_events.cc
+    src/audio/mp3_clip.cc
+    src/audio/audio_stream.cc
+    src/audio/wav_clip.cc
     src/platform/input.cc
     src/render/debug_draw.cc
     src/ui/ui.cc
@@ -79,6 +87,37 @@ set(MARE_STB_TARGET mare_stb CACHE INTERNAL "")
 # with stb a dependency of the engine the order is right for every consumer, and a target that
 # also names mare_stb (the game, the tests) simply repeats it.
 target_link_libraries(mare_engine PUBLIC mare_stb)
+
+if(MARE_HRTF AND WIN32)
+    include(FetchContent)
+    FetchContent_Declare(steam_audio
+        URL https://github.com/ValveSoftware/steam-audio/releases/download/v4.8.1/steamaudio_4.8.1.zip
+        URL_HASH SHA256=4a0aa5ec1176f38f0b0993a37c2259d9e86f27e22d5e24f83ec4c3cb9a1d5449)
+    FetchContent_GetProperties(steam_audio)
+    if(NOT steam_audio_POPULATED)
+        FetchContent_Populate(steam_audio)
+    endif()
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(MARE_STEAM_AUDIO_ARCH windows-x64)
+    else()
+        set(MARE_STEAM_AUDIO_ARCH windows-x86)
+    endif()
+    add_library(mare_steam_audio SHARED IMPORTED GLOBAL)
+    set_target_properties(mare_steam_audio PROPERTIES
+        IMPORTED_IMPLIB "${steam_audio_SOURCE_DIR}/lib/${MARE_STEAM_AUDIO_ARCH}/phonon.lib"
+        IMPORTED_LOCATION "${steam_audio_SOURCE_DIR}/lib/${MARE_STEAM_AUDIO_ARCH}/phonon.dll"
+        MARE_THIRD_PARTY_NOTICE "${steam_audio_SOURCE_DIR}/THIRDPARTY.md"
+        INTERFACE_INCLUDE_DIRECTORIES "${steam_audio_SOURCE_DIR}/include")
+    target_compile_definitions(mare_engine PRIVATE MARE_HRTF_ENABLED=1)
+    target_link_libraries(mare_engine PUBLIC mare_steam_audio)
+endif()
+
+if(WIN32)
+    add_library(mare_audio_output STATIC src/audio/output_sokol.cc)
+    target_include_directories(mare_audio_output PUBLIC "${MARE_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    mare_apply_common_flags(mare_audio_output)
+endif()
+
 
 # ---------------------------------------------------------------------------------------
 # platform backends (scope item 6)
