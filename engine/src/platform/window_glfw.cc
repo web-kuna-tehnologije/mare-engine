@@ -25,6 +25,10 @@
 
 #define GLFW_INCLUDE_NONE
 #include "../../../ext/ext-3rd/ext-glfw3/include/GLFW/glfw3.h"
+#if defined(_WIN32)
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include "../../../ext/ext-3rd/ext-glfw3/include/GLFW/glfw3native.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -41,7 +45,7 @@ void error_cb(int code, const char *desc) { fprintf(stderr, "glfw error %d: %s\n
 
 class GlfwWindow final : public Window {
 public:
-    explicit GlfwWindow(GLFWwindow *w) : w_(w) {
+    explicit GlfwWindow(GLFWwindow *w, bool has_context) : w_(w), has_context_(has_context) {
         glfwSetWindowUserPointer(w_, this);
         glfwSetScrollCallback(w_, [](GLFWwindow *win, double, double dy) {
             auto *self = (GlfwWindow *)glfwGetWindowUserPointer(win);
@@ -62,27 +66,59 @@ public:
         ++g_windows;
     }
     ~GlfwWindow() override {
+        if (w_) glfwSetCursor(w_, nullptr);
+        for (GLFWcursor *c : cursors_) if (c) glfwDestroyCursor(c);
+        cursors_.clear();
         if (w_) glfwDestroyWindow(w_);
         if (--g_windows <= 0 && g_glfw_up) { glfwTerminate(); g_glfw_up = false; }
+    }
+    int create_cursor(const unsigned char *rgba, int w, int h, int hot_x, int hot_y) override {
+        if (!rgba || w <= 0 || h <= 0) return -1;
+        GLFWimage img; img.width = w; img.height = h; img.pixels = const_cast<unsigned char *>(rgba);
+        GLFWcursor *c = glfwCreateCursor(&img, hot_x, hot_y);
+        if (!c) return -1;
+        cursors_.push_back(c);
+        return (int)cursors_.size() - 1;
+    }
+    void set_cursor(int id) override {
+        if (id == cursor_id_ || !w_) return;
+        GLFWcursor *c = (id >= 0 && id < (int)cursors_.size()) ? cursors_[id] : nullptr;
+        glfwSetCursor(w_, c);
+        cursor_id_ = c ? id : -1;
     }
 
     bool should_close() const override { return glfwWindowShouldClose(w_) != 0; }
     void request_close() override { glfwSetWindowShouldClose(w_, 1); }
     void cancel_close() override { glfwSetWindowShouldClose(w_, 0); }
     void poll() override { scroll_ = 0; nkeys_ = 0; ntext_ = 0; glfwPollEvents(); }
-    void swap() override { glfwSwapBuffers(w_); }
-    void make_current() override { glfwMakeContextCurrent(w_); }
+    void swap() override { if (has_context_) glfwSwapBuffers(w_); }
+    void make_current() override { if (has_context_) glfwMakeContextCurrent(w_); }
 
     void framebuffer_size(int *w, int *h) const override { int a = 0, b = 0; glfwGetFramebufferSize(w_, &a, &b); if (w) *w = a; if (h) *h = b; }
     void window_size(int *w, int *h) const override { int a = 0, b = 0; glfwGetWindowSize(w_, &a, &b); if (w) *w = a; if (h) *h = b; }
     void set_title(const char *title) override { glfwSetWindowTitle(w_, title ? title : ""); }
-    void set_swap_interval(int interval) override { glfwMakeContextCurrent(w_); glfwSwapInterval(interval); }
+    void set_swap_interval(int interval) override { if (has_context_) { glfwMakeContextCurrent(w_); glfwSwapInterval(interval); } }
     float refresh_hz() const override {
         GLFWmonitor *m = glfwGetPrimaryMonitor();
         const GLFWvidmode *mode = m ? glfwGetVideoMode(m) : nullptr;
         return mode ? (float)mode->refreshRate : 0.f;
     }
     void *native_handle() const override { return w_; }
+    void *native_window_handle() const override {
+#if defined(_WIN32)
+        return glfwGetWin32Window(w_);
+#else
+        return nullptr;
+#endif
+    }
+    void *native_instance_handle() const override {
+#if defined(_WIN32)
+        HWND hwnd = glfwGetWin32Window(w_);
+        return hwnd ? reinterpret_cast<void *>(GetWindowLongPtr(hwnd, GWLP_HINSTANCE)) : nullptr;
+#else
+        return nullptr;
+#endif
+    }
 
     bool key_down(int key) const override { return glfwGetKey(w_, key) == GLFW_PRESS; }
     int poll_key_events(KeyEvent *dst, int cap) override {
@@ -106,6 +142,7 @@ public:
     }
 
     void clear(float r, float g, float b) override {
+        if (!has_context_) return;
         int w = 0, h = 0; glfwGetFramebufferSize(w_, &w, &h);
         glViewport(0, 0, w, h);
         glClearColor(r, g, b, 1.f);
@@ -115,7 +152,7 @@ public:
     // Front buffer -> RGB8, rows flipped so the caller gets top-down (what every image format
     // and every screenshot path here already expects).
     bool capture_rgb(unsigned char *dst, int w, int h) override {
-        if (!dst || w <= 0 || h <= 0) return false;
+        if (!has_context_ || !dst || w <= 0 || h <= 0) return false;
         glfwMakeContextCurrent(w_);
         std::vector<unsigned char> row((size_t)w * 3);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -176,6 +213,9 @@ private:
     }
 
     GLFWwindow *w_ = nullptr;
+    bool has_context_ = true;
+    std::vector<GLFWcursor *> cursors_;
+    int cursor_id_ = -1;
     int mode_ = kWindowed;
     int wx_ = 0, wy_ = 0, ww_ = 0, wh_ = 0; bool have_rect_ = false, was_max_ = false;
     double scroll_ = 0;
@@ -192,7 +232,8 @@ std::unique_ptr<Window> create_window(const WindowDesc &desc) {
         g_glfw_up = true;
     }
     glfwDefaultWindowHints();
-    if (!desc.gl_any_version) {
+    if (desc.no_client_api) glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    if (!desc.no_client_api && !desc.gl_any_version) {
         glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, desc.gl_major);
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, desc.gl_minor);
         if (desc.gl_core) glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -225,16 +266,18 @@ std::unique_ptr<Window> create_window(const WindowDesc &desc) {
     }
     GLFWmonitor *fs = desc.fullscreen ? mon : nullptr;
     GLFWwindow *w = glfwCreateWindow(desc.width, desc.height, desc.title ? desc.title : "mare", fs, nullptr);
-    if (!w && desc.depth_bits > 24) {                         // retry smaller depth (Intel)
+    if (!w && !desc.no_client_api && desc.depth_bits > 24) { // retry smaller depth (Intel)
         glfwWindowHint(GLFW_DEPTH_BITS, 24);
         w = glfwCreateWindow(desc.width, desc.height, desc.title ? desc.title : "mare", fs, nullptr);
     }
     if (!w) { if (g_windows <= 0) { glfwTerminate(); g_glfw_up = false; } return nullptr; }
     if (desc.maximized) glfwMaximizeWindow(w);
     if (desc.visible) glfwShowWindow(w);
-    glfwMakeContextCurrent(w);
-    glfwSwapInterval(desc.swap_interval);
-    return std::unique_ptr<Window>(new GlfwWindow(w));
+    if (!desc.no_client_api) {
+        glfwMakeContextCurrent(w);
+        glfwSwapInterval(desc.swap_interval);
+    }
+    return std::unique_ptr<Window>(new GlfwWindow(w, !desc.no_client_api));
 }
 
 const char *backend_name() { return "glfw3"; }

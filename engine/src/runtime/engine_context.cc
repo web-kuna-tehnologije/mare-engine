@@ -143,6 +143,26 @@ int EngineContext::open_asset_stores(int *store_count, int *extra_count) {
     char manifest[512]; snprintf(manifest, sizeof manifest, "%s/manifest.json", asset_root());
     n_store = asset_registry_load(manifest);
     namespace fs = std::filesystem;
+    // Load fitted fleet descriptors first: a same-name build/ship_refit entry
+    // below is an intentional override, not a second registry entry.
+    if (!getenv("MARE_SHIP_ASSETS")) {
+      for (const char *generation : {"gen1_runtime", "gen2_runtime", "gen3_runtime", "gen4_runtime"}) {
+        const fs::path fitted_dirs[] = {
+            fs::path("game/assets/ships") / generation, fs::path("../../game/assets/ships") / generation,
+            fs::path(asset_root()) / "ships" / generation
+        };
+        for (const auto &dir : fitted_dirs) {
+            const fs::path manifest_path = dir / "manifest.json";
+            if (FILE *file = fopen(manifest_path.string().c_str(), "rb")) {
+                fclose(file);
+                const int count = asset_registry_load(manifest_path.string().c_str());
+                if (count <= 0) LOG_ERROR("asset", "cannot load fitted %s manifest %s", generation, manifest_path.string().c_str());
+                else LOG_INFO("asset", "fitted %s fleet: %d parts from %s", generation, count, manifest_path.string().c_str());
+                break;
+            }
+        }
+      }
+    }
     for (int domain = 0; domain < 2; ++domain) {
         const char *label = domain ? "ship" : "city";
         const char *override_env = getenv(domain ? "MARE_SHIP_ASSETS" : "MARE_CITY_ASSETS");
@@ -174,22 +194,19 @@ int EngineContext::open_asset_stores(int *store_count, int *extra_count) {
             break;
         }
     }
-    if (!getenv("MARE_SHIP_ASSETS")) {
-      for (const char *generation : {"gen1_runtime", "gen2_runtime"}) {
-        const fs::path fitted_dirs[] = {
-            fs::path("game/assets/ships") / generation, fs::path("../../game/assets/ships") / generation,
-            fs::path(asset_root()) / "ships" / generation
-        };
-        for (const auto &dir : fitted_dirs) {
+    // 0.23.34: the Meshy city catalogue (tools/prepare_city_assets.py); every role is "cty_<id>",
+    // demand-loaded by the city layout that names it
+    if (!getenv("MARE_CITY_ASSETS")) {
+        const fs::path city_dirs[] = { fs::path("game/assets/city"), fs::path("../../game/assets/city"),
+                                       fs::path(asset_root()) / "city" };
+        for (const auto &dir : city_dirs) {
             const fs::path manifest_path = dir / "manifest.json";
             if (FILE *file = fopen(manifest_path.string().c_str(), "rb")) {
                 fclose(file);
                 const int count = asset_registry_load(manifest_path.string().c_str());
-                if (count <= 0) LOG_ERROR("asset", "cannot load fitted %s manifest %s", generation, manifest_path.string().c_str());
-                else LOG_INFO("asset", "fitted %s fleet: %d parts from %s", generation, count, manifest_path.string().c_str());
+                LOG_INFO("asset", "city catalogue: %d assets from %s", count, manifest_path.string().c_str());
                 break;
             }
-      }
         }
     }
     stores_opened_ = true;

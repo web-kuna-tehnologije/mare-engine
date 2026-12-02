@@ -143,12 +143,14 @@ typedef struct nphys_damage_t {
     int   stranded;  // 0.22.20 (issue16): stuck fast on the ground - no helm, no way
     int   masts_down;// masts carried away so far (each is an event)
     int   blew_up;   // 0.22.19: the magazine went; she is gone at once, not by degrees
+    float guns_bank[2]; // normalized battery damage: port [0], starboard [1]
 } nphys_damage_t;
 
 void nphys_damage_get(int id, nphys_damage_t *out);   // zeros when the id is not a body
 // A blow dealt by something other than round shot - a ram, a grounding, a fire below:
 // `where` is 0 below the waterline, 1 on the gun deck, 2 aloft.
 void nphys_damage_add(int id, int where, float amount);
+// Restoring a legacy snapshot with guns > 0 and both banks zero applies it to both banks.
 void nphys_damage_restore(int id, const nphys_damage_t *damage);
 // 0.22.22 (todo 178, and the two honest gaps the muster list was leaving): her people and her
 // powder. `nphys_man` sets how full she comes into the action (1 = her full complement and

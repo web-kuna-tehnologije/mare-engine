@@ -21,7 +21,12 @@
 namespace mare::core {
 namespace {
 
-void make_dir(const char *p) { mare::platform::sys::make_directory(p); }
+void make_dir(const char *p) {   // creates parents too ("logs/tests")
+    char buf[512]; snprintf(buf, sizeof buf, "%s", p);
+    for (char *s = buf + 1; *s; ++s)
+        if (*s == '/' || *s == '\\') { char c = *s; *s = 0; mare::platform::sys::make_directory(buf); *s = c; }
+    mare::platform::sys::make_directory(buf);
+}
 
 bool stderr_is_tty() { return mare::platform::sys::stderr_is_tty(); }
 

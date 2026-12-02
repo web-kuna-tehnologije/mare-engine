@@ -116,6 +116,7 @@ int AssetRegistry::desc_parse(const char *json, size_t n, const char *dir, asset
             jstrcpy(&j, jget(&j, l, "node"), d->lod[i].node, sizeof d->lod[i].node);
             d->lod[i].dist = (float)jnum(&j, jget(&j, l, "dist"), 0);
             d->lod[i].px = (float)jnum(&j, jget(&j, l, "px"), 0);
+            jstrcpy(&j, jget(&j, l, "maps"), d->lod[i].maps, sizeof d->lod[i].maps);
         }
     } else {
         d->nlods = 1;
@@ -175,6 +176,10 @@ int AssetRegistry::desc_validate(const asset_desc_t *d, char *err, size_t errcap
     if (!std::isfinite(d->depth_scale) || d->depth_scale < 0.f || d->depth_scale > 0.02f)
         DFAIL("'%s': depth_scale must be finite and in [0,0.02]", d->name);
     if (d->surface_maps && d->uv_tex != 1) DFAIL("'%s': surface_maps requires UV texture sidecars", d->name);
+    for (int i = 0; i < d->nlods; ++i)
+        if (d->lod[i].maps[0] && d->uv_tex != 1) DFAIL("'%s': LOD %d 'maps' requires UV texture sidecars", d->name, i);
+    for (int i = 0; i < d->nlods; ++i)
+        if (strpbrk(d->lod[i].maps, "/\\ .\t\"")) DFAIL("'%s': LOD %d 'maps' must be a plain suffix", d->name, i);
     if (!d->name[0]) DFAIL("descriptor has no 'name'");
     if (strpbrk(d->name, "/\\ \t\"")) DFAIL("asset name '%s' may not contain spaces or slashes", d->name);
     if (d->nlods < 1 || d->nlods > ASSET_MAX_LODS) DFAIL("'%s': %d LODs (1..%d allowed)", d->name, d->nlods, ASSET_MAX_LODS);
@@ -243,6 +248,14 @@ int AssetRegistry::register_desc(const char *desc_path, OverrideKind kind) {
             if (!asset_file_exists(file)) {
                 LOG_ERROR("asset", "%s: override LOD %d missing: %s (existing descriptor retained)", desc_path, l, file);
                 return -1;
+            }
+            const char *kinds[] = {"albedo", "normal", "surface"};
+            for (int k = 0; parsed.lod[l].maps[0] && k < (parsed.surface_maps ? 3 : 2); ++k) {
+                snprintf(file, sizeof file, "%s/%s_%s.png", parsed.dir, kinds[k], parsed.lod[l].maps);
+                if (!asset_file_exists(file)) {
+                    LOG_ERROR("asset", "%s: LOD %d map missing: %s (existing descriptor retained)", desc_path, l, file);
+                    return -1;
+                }
             }
         }
         if (parsed.surface_maps) {

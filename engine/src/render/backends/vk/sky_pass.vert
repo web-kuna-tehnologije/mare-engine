@@ -1,5 +1,5 @@
 #version 450
-// The sky pass in Vulkan dialect (docs/ROADMAP.md "port a real pass to Vulkan"), vertex half:
+// The sky pass in Vulkan dialect (docs/archive/ROADMAP.md "port a real pass to Vulkan"), vertex half:
 // a fullscreen triangle from gl_VertexIndex - no vertex buffer at all, where the GL side draws
 // its -1..3 triangle (common/fullscreen.vert). The uv mapping is identical, and because
 // Vulkan's NDC y points down while GL's points up, a fragment at a given v_uv lands at the

@@ -1,11 +1,10 @@
 // mare::engine::rhi::Device - the abstract render device the C ABI in rhi.h dispatches to
-// (docs/REWRITE_PLAN.md T4). Every backend implements this one interface:
+// (docs/archive/REWRITE_PLAN.md T4). Every backend implements this one interface:
 //
 //   GlDevice      rhi_gl.cc    the production backend (GL 3 / 4.0 tessellation / 3.2 geometry)
-//   VulkanDevice  rhi_vk.cc    bring-up: loads the loader, creates instance + device + queue,
-//                              reports the adapter; drawing is delegated to the GL device
-//                              until the SPIR-V pipeline work lands (T8)
-//   Dx12Device    rhi_dx12.cc  the API-neutrality stub: reports itself and delegates
+//   VulkanDevice  rhi_vk.cc    native Win32 surface and swapchain triangle pass; unsupported
+//                              game RHI operations report errors rather than drawing through GL
+//   Dx12Device    rhi_dx12.cc  native DXGI swapchain and triangle pass; same explicit limitation
 //
 // The active device is chosen once, before rhi_init (rhi_select / --rhi= / MARE_RHI), and the
 // `rhi_*` C functions in rhi.cc are one-line shims onto it, so no pass knows which backend it
@@ -24,13 +23,15 @@ namespace mare::engine::rhi {
 struct Device {
     virtual ~Device() {}
     virtual const char *backend_name() = 0;
+    virtual void set_native_window(void *window, void *instance) { (void)window; (void)instance; }
 
     // device
     virtual void        init() = 0;
+    virtual void        shutdown() {}
     virtual const char *info() = 0;
     virtual int         check_errors(const char *where) = 0;
 
-    // The Vulkan sky pass (docs/ROADMAP.md "port a real pass to Vulkan"): render the sky
+    // The Vulkan sky pass (docs/archive/ROADMAP.md "port a real pass to Vulkan"): render the sky
     // offscreen from a 40-float std140 UBO (mat4 inv_vp + campos, sun, sky, suncol, params,
     // cloud as vec4s) into w*h RGBA8. Returns 1 when the backend did it, 0 when it cannot -
     // the GL device and a Vulkan build without SPIR-V both say 0, and gfx/sky.cc's start-up

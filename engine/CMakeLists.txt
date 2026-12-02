@@ -1,4 +1,4 @@
-# mare_engine - the core (docs/ENGINE_CORE.md, docs/REWORK_AUDIT.md)
+# mare_engine - the core (docs/ENGINE_CORE.md, docs/archive/REWORK_AUDIT.md)
 #
 # What is in it is what carries no game state: measured before the split, none of these files
 # mentions `G.`, game_t, sim/ or world/. The include root is engine/src, so a caller writes
@@ -118,7 +118,6 @@ if(WIN32)
     mare_apply_common_flags(mare_audio_output)
 endif()
 
-
 # ---------------------------------------------------------------------------------------
 # platform backends (scope item 6)
 #
@@ -144,20 +143,16 @@ elseif(APPLE)
 else()
     find_package(OpenGL)
     find_package(X11)
-    if(OPENGL_FOUND AND X11_FOUND AND X11_Xcursor_INCLUDE_PATH AND X11_Xrandr_INCLUDE_PATH
-       AND X11_Xinerama_INCLUDE_PATH AND X11_Xi_INCLUDE_PATH)
+    if(OPENGL_FOUND AND X11_FOUND)
         set(MARE_GLFW_OK TRUE)
         set(MARE_GLFW_LIBS OpenGL::GL ${X11_LIBRARIES} ${CMAKE_DL_LIBS})
     else()
-        message(STATUS "mare: OpenGL or X11 extension development headers are missing - GLFW is skipped")
+        message(STATUS "mare: no OpenGL/X11 development libraries - the GLFW backend is skipped (null backend stands)")
     endif()
 endif()
 
 if(MARE_PLATFORM_BACKEND STREQUAL "null" OR MARE_PLATFORM_BACKEND STREQUAL "none")
     set(MARE_GLFW_OK FALSE)
-endif()
-if(MARE_PLATFORM_BACKEND STREQUAL "glfw" AND NOT MARE_GLFW_OK)
-    message(FATAL_ERROR "The requested GLFW backend requires the platform OpenGL and window development libraries")
 endif()
 if(MARE_GLFW_OK)
     add_library(mare_platform_glfw STATIC src/platform/window_glfw.cc src/platform/glfw_impl.c)
@@ -177,11 +172,11 @@ endif()
 # ---------------------------------------------------------------------------------------
 # render backends (scope items 8-9, todo 475, 0.23.7)
 #
-# The GL device and the Vulkan / DX12 bring-up devices, with glad compiled exactly once here
+# The GL device and native Vulkan / DX12 pass devices, with glad compiled exactly once here
 # (render/backends/glad_impl.c) - they used to live in the game because the GL device took its
 # entry points from the v3 framework. A program that draws links this and calls
 # rhi_register_backends() before its first frame; mare_engine never references it.
-if(MARE_GLFW_OK AND MARE_BUILD_RENDER_BACKENDS)
+if(MARE_GLFW_OK)
     add_library(mare_render_backends STATIC
         src/render/backends/rhi_gl.cc src/render/backends/rhi_vk.cc src/render/backends/rhi_dx12.cc
         src/render/backends/rhi_backends.cc src/render/backends/glad_impl.c)
@@ -198,24 +193,74 @@ if(MARE_GLFW_OK AND MARE_BUILD_RENDER_BACKENDS)
         target_include_directories(mare_render_backends PRIVATE "${MARE_VULKAN_INCLUDE}")
         message(STATUS "Vulkan headers: ${MARE_VULKAN_INCLUDE}")
     endif()
-    # The Vulkan device's self-test pass (a copy of a sky pass, compared against GL at start-up):
-    # GLSL -> SPIR-V as a build step when glslangValidator is around, straight into C headers.
+    # GLSL -> SPIR-V for the Vulkan swapchain pass (and the existing offscreen sky pass).
     get_filename_component(MARE_VULKAN_SDK_BIN "${MARE_VULKAN_INCLUDE}/../Bin" ABSOLUTE)
     find_program(MARE_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "${MARE_VULKAN_SDK_BIN}")
     if(MARE_VULKAN_INCLUDE AND MARE_GLSLANG)
         set(VK_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/vkspv")
         set(VK_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/vk")
         file(MAKE_DIRECTORY "${VK_SPV_DIR}")
+        add_custom_command(OUTPUT "${VK_SPV_DIR}/vk_native_vert_spv.h"
+            COMMAND "${MARE_GLSLANG}" -V --vn vk_native_vert_spv "${VK_SRC}/native_pass.vert" -o "${VK_SPV_DIR}/vk_native_vert_spv.h"
+            DEPENDS "${VK_SRC}/native_pass.vert" COMMENT "GLSL -> SPIR-V: Vulkan native pass vertex shader")
+        add_custom_command(OUTPUT "${VK_SPV_DIR}/vk_native_frag_spv.h"
+            COMMAND "${MARE_GLSLANG}" -V --vn vk_native_frag_spv "${VK_SRC}/native_pass.frag" -o "${VK_SPV_DIR}/vk_native_frag_spv.h"
+            DEPENDS "${VK_SRC}/native_pass.frag" COMMENT "GLSL -> SPIR-V: Vulkan native pass fragment shader")
         add_custom_command(OUTPUT "${VK_SPV_DIR}/vk_sky_vert_spv.h"
             COMMAND "${MARE_GLSLANG}" -V --vn vk_sky_vert_spv "${VK_SRC}/sky_pass.vert" -o "${VK_SPV_DIR}/vk_sky_vert_spv.h"
-            DEPENDS "${VK_SRC}/sky_pass.vert" COMMENT "GLSL -> SPIR-V: the Vulkan self-test pass (vertex)")
+            DEPENDS "${VK_SRC}/sky_pass.vert" COMMENT "GLSL -> SPIR-V: Vulkan offscreen sky vertex shader")
         add_custom_command(OUTPUT "${VK_SPV_DIR}/vk_sky_frag_spv.h"
             COMMAND "${MARE_GLSLANG}" -V --vn vk_sky_frag_spv "${VK_SRC}/sky_pass.frag" -o "${VK_SPV_DIR}/vk_sky_frag_spv.h"
-            DEPENDS "${VK_SRC}/sky_pass.frag" COMMENT "GLSL -> SPIR-V: the Vulkan self-test pass (fragment)")
-        target_sources(mare_render_backends PRIVATE "${VK_SPV_DIR}/vk_sky_vert_spv.h" "${VK_SPV_DIR}/vk_sky_frag_spv.h")
+            DEPENDS "${VK_SRC}/sky_pass.frag" COMMENT "GLSL -> SPIR-V: Vulkan offscreen sky fragment shader")
+        target_sources(mare_render_backends PRIVATE
+            "${VK_SPV_DIR}/vk_native_vert_spv.h" "${VK_SPV_DIR}/vk_native_frag_spv.h"
+            "${VK_SPV_DIR}/vk_sky_vert_spv.h" "${VK_SPV_DIR}/vk_sky_frag_spv.h")
         target_include_directories(mare_render_backends PRIVATE "${VK_SPV_DIR}")
-        target_compile_definitions(mare_render_backends PRIVATE MARE_VK_SKY_SPV=1)
-        message(STATUS "Vulkan self-test pass: ${MARE_GLSLANG}")
+        target_compile_definitions(mare_render_backends PRIVATE MARE_VK_SKY_SPV=1 MARE_VK_NATIVE_PASS_SPV=1)
+        message(STATUS "Vulkan GLSL -> SPIR-V passes: ${MARE_GLSLANG}")
+    endif()
+
+    # The DX12 pass is compiled to DXIL and embedded so runtime shader files/compiler paths are
+    # not required. Without DXC/Python it remains explicitly unavailable; it never draws via GL.
+    find_program(MARE_DXC dxc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(WIN32 AND MARE_DXC AND Python3_Interpreter_FOUND)
+        set(DX12_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/dx12pass")
+        set(DX12_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/dx12/pass.hlsl")
+        set(DX12_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/tools/dxil2h.py")
+        file(MAKE_DIRECTORY "${DX12_SPV_DIR}")
+        foreach(stage vs ps)
+            if(stage STREQUAL "vs")
+                set(entry vs_main)
+            else()
+                set(entry ps_main)
+            endif()
+            add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_${stage}.dxil"
+                COMMAND "${MARE_DXC}" -T ${stage}_6_0 -E ${entry} -Fo "${DX12_SPV_DIR}/dx12_${stage}.dxil" "${DX12_SRC}"
+                DEPENDS "${DX12_SRC}" COMMENT "DX12: compiling ${stage} native pass shader")
+            add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_${stage}.h"
+                COMMAND "${Python3_EXECUTABLE}" "${DX12_TOOL}" "${DX12_SPV_DIR}/dx12_${stage}.dxil"
+                    "${DX12_SPV_DIR}/dx12_${stage}.h" dx12_${stage}_dxil
+                DEPENDS "${DX12_SPV_DIR}/dx12_${stage}.dxil" "${DX12_TOOL}"
+                COMMENT "DX12: embedding ${stage} native pass shader")
+            target_sources(mare_render_backends PRIVATE "${DX12_SPV_DIR}/dx12_${stage}.h")
+        endforeach()
+        target_include_directories(mare_render_backends PRIVATE "${DX12_SPV_DIR}")
+        target_compile_definitions(mare_render_backends PRIVATE MARE_DX12_NATIVE_PASS=1)
+        message(STATUS "DX12 native pass shaders: ${MARE_DXC}")
+    endif()
+endif()
+
+# Optional standalone check for the native triangle pipelines and swapchains. It uses a GLFW
+# no-client-API window and does not initialize or link a GL context for presentation.
+option(MARE_BUILD_NATIVE_PASS_SMOKE "Build the Vulkan/DX12 native swapchain smoke executable" OFF)
+if(MARE_BUILD_NATIVE_PASS_SMOKE)
+    if(WIN32 AND MARE_GLFW_OK AND TARGET mare_render_backends)
+        add_executable(mare_native_pass_smoke src/render/backends/native_pass_smoke.cc)
+        target_link_libraries(mare_native_pass_smoke PRIVATE mare_render_backends mare_platform_glfw)
+        mare_apply_common_flags(mare_native_pass_smoke)
+    else()
+        message(FATAL_ERROR "MARE_BUILD_NATIVE_PASS_SMOKE requires Windows and the GLFW render backend")
     endif()
 endif()
 

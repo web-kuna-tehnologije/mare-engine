@@ -17,9 +17,11 @@ extern "C" {
 
 int    texture_request(const char *path, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap);
 int    texture_from_pixels(const char *key, int w, int h, const unsigned char *rgb, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap);
-// 0.23.7 (todo 478): pixels with a way back. `source` is called (render thread) when an evicted
+// Pixels with a way back. `source` is called on a DECODE worker when an evicted
 // entry is asked for again and must return freshly malloc'd RGB(A) pixels of the same size and
-// format, or NULL; the cache frees them with free() after the upload. Such an entry is
+// format, or NULL; the cache frees them after the budgeted MAIN upload. The callback must
+// not access GPU objects or mutable render-thread state; user data must outlive pending jobs.
+// Synchronous/headless job mode still calls it inline. Such an entry is
 // evictable like a file - before this an embedded hull map was pinned for the whole session.
 typedef unsigned char *(*texture_source_fn)(void *user, int *w, int *h);
 int    texture_from_pixels_src(const char *key, int w, int h, const unsigned char *rgb, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap,

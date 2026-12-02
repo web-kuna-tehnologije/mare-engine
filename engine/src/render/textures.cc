@@ -65,6 +65,7 @@ private:
     static void tex_stage_upload(void *p);      // MAIN
     static void tex_stage_decode(void *p);      // DECODE
     static void tex_stage_read(void *p);        // IO
+    static void tex_stage_source(void *p);      // DECODE
 
 public:
     int  request(const char *path, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap);
@@ -195,6 +196,22 @@ void Textures::tex_stage_read(void *p) {       // IO
     jobs_submit(JOB_LANE_DECODE, tex_stage_decode, t, 0);
 }
 
+void Textures::tex_stage_source(void *p) {
+    texstream_t *t = (texstream_t *)p;
+    if (!textures().closing_) {
+        int w = 0, h = 0;
+        t->px = t->source(t->source_user, &w, &h);
+        if (t->px && w == t->w && h == t->h) {
+            ++t->regenerated;
+        } else {
+            LOG_WARN("gfx", "texture %s: its source could not restore %dx%d pixels (returned %dx%d)",
+                     t->path, t->w, t->h, w, h);
+            free(t->px); t->px = NULL;
+        }
+    }
+    jobs_submit(JOB_LANE_MAIN, tex_stage_upload, t, 0);
+}
+
 int Textures::request(const char *path, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap) {
     for (int i = 0; i < ntexs; ++i) if (!strcmp(texs[i].path, path)) return i;
     texs.emplace_back();
@@ -227,22 +244,8 @@ const rhi_texture_t *Textures::get(int handle) {
     if (handle < 0 || handle >= ntexs) return NULL;
     texstream_t *t = &texs[handle];
     if (t->state == TEX_EVICTED && t->reloadable && t->source) {        // 0.23.7 (478): pixels its owner can produce again
-        int w = 0, h = 0; double t0 = diag_now();
-        unsigned char *px = t->source(t->source_user, &w, &h);
-        if (px && w == t->w && h == t->h) {
-            t->tex = rhi_texture_make(w, h, t->fmt, t->filter, t->wrap, px);
-            t->state = TEX_READY; t->regenerated++;
-            note_resident(t);
-            LOG_INFO("gfx", "texture %s: %dx%d regenerated from its source after eviction in %.0f ms (%d time%s)",
-                     t->path, w, h, (diag_now() - t0) * 1000, t->regenerated, t->regenerated == 1 ? "" : "s");
-        } else {
-            t->state = TEX_FAILED;
-            LOG_WARN("gfx", "texture %s: its source could not produce the pixels again (%dx%d)", t->path, w, h);
-        }
-        free(px);
-        if (t->state != TEX_READY) return NULL;
-        t->last_frame = frame_;
-        return &t->tex;
+        t->state = TEX_LOADING; t->evicted = 0; t->t0 = diag_now();
+        jobs_submit(JOB_LANE_DECODE, tex_stage_source, t, 0);
     }
     if (t->state == TEX_EVICTED && t->reloadable) {                     // a file can come back on its own
         t->state = TEX_LOADING; t->evicted = 0; t->t0 = diag_now();

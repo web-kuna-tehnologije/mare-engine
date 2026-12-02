@@ -28,6 +28,7 @@ struct WindowDesc {
     int  width = 1280, height = 720;
     bool resizable = true;
     bool visible = true;         // false: created hidden (offscreen capture, tests, CI)
+    bool no_client_api = false;  // native swapchains: create no OpenGL context
     int  msaa = 0;               // 0 = off
     int  gl_major = 3, gl_minor = 3;
     bool gl_core = true;
@@ -79,6 +80,10 @@ public:
     virtual void set_swap_interval(int interval) = 0;
     virtual float refresh_hz() const = 0;            // 0 when unknown
     virtual void *native_handle() const = 0;         // GLFWwindow* for the GLFW backend
+    // OS handles, distinct from the backend handle above. On Windows these are HWND and
+    // HINSTANCE; unsupported backends/platforms return null. Valid for the window's lifetime.
+    virtual void *native_window_handle() const { return nullptr; }
+    virtual void *native_instance_handle() const { return nullptr; }
 
     virtual bool key_down(int key) const = 0;        // GLFW key codes
     virtual MouseState mouse() const = 0;
@@ -104,6 +109,10 @@ public:
     virtual void set_display_mode(int mode) { (void)mode; }
     virtual int display_mode() const { return kWindowed; }
     virtual void show() {}                           // map a window created with visible=false
+    // Custom mouse cursors (0.23.48): create_cursor takes RGBA8 pixels and the hotspot and returns
+    // an id (-1 when unsupported); set_cursor(-1) restores the system arrow.
+    virtual int create_cursor(const unsigned char *rgba, int w, int h, int hot_x, int hot_y) { (void)rgba; (void)w; (void)h; (void)hot_x; (void)hot_y; return -1; }
+    virtual void set_cursor(int id) { (void)id; }
 };
 
 // Defined by the backend target that is linked (mare_platform_glfw today). A program that links

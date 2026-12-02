@@ -17,8 +17,9 @@
 //     "file": "church.glb",                       // default file for every LOD
 //     "lods": [ { "node": "Church_LOD0", "dist": 0 },        // LODs by node name in one file ...
 //               { "node": "Church_LOD1", "dist": 40 },        // used from this camera distance (1080p, 45 deg)
-//               { "file": "church_far.glb", "px": 24 } ],     // ... or by separate file; "px": used once the
-//                                                              //     model is smaller than this on a 1080p screen
+//               { "file": "church_far.glb", "px": 24,         // ... or by separate file; "px": used once the
+//                 "maps": "lod2" } ],                          //     model is smaller than this on a 1080p screen;
+//                                                              //     "maps": own albedo_lod2.png/normal_lod2.png (uv_textures)
 //     "scale":  { "fit": "height", "size": 0.45 },           // or { "factor": 0.01 }
 //     "pivot":  "base_center",                                // keep | center | base_center
 //     "pivot_offset": [0, 0, 0],                              // world units, after normalisation
@@ -37,7 +38,7 @@
 extern "C" {
 #endif
 
-#define ASSET_MAX          512
+#define ASSET_MAX          1024   // ships + generated set + the 249-entry Meshy city catalogue
 #define ASSET_MAX_LODS     6      // LOD0..LOD5 (tools/meshy_import.py); the selector allows one more level for the icon
 #define ASSET_MAX_MATRULES 8
 #define ASSET_PATH         256
@@ -60,7 +61,9 @@ typedef struct asset_matrule_t {
 // Each LOD after the first says when it takes over: at `dist` world units of camera distance
 // (converted to a pixel size for the reference 1080p view at load, so it holds at any
 // resolution), or directly at `px` pixels of projected size. One of the two; px wins if both.
-typedef struct asset_lod_desc_t { char file[ASSET_PATH]; char node[64]; float dist, px; } asset_lod_desc_t;
+// maps: 0.23.42 - uv_textures LOD with its own unwrap; samples albedo_<maps>.png / normal_<maps>.png
+// (/ surface_<maps>.png) beside the descriptor instead of the shared maps. Empty = shared.
+typedef struct asset_lod_desc_t { char file[ASSET_PATH]; char node[64]; float dist, px; char maps[16]; } asset_lod_desc_t;
 
 typedef struct asset_desc_t {
     char name[64];
@@ -121,6 +124,7 @@ typedef struct asset_t {
     int    reload_lod;                    // 1 + a trimmed LOD being restored; coarse GPU meshes remain drawable
     unsigned reload_failed;               // failed restore bits; do not retry every frame until unload
     int    tex_handle[3];                 // albedo, normal, optional packed surface; zero = not requested
+    int    lod_tex_handle[ASSET_MAX_LODS][3];   // the same for a LOD with its own maps (desc.lod[l].maps)
     asset_image_t albedo, normal;         // uv_tex == 2: the embedded base colour and the derived normal map, until the renderer takes them
     char   img_src[ASSET_PATH];           // 0.23.7 (478): the file and image index the embedded albedo was decoded from,
     int    img_src_index;                 //   so an evicted map can be produced again (asset_reload_image)

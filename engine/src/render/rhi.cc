@@ -1,4 +1,4 @@
-// The RHI's C ABI (rhi.h) and backend selection (docs/REWRITE_PLAN.md T4): every rhi_* call
+// The RHI's C ABI (rhi.h) and backend selection (docs/archive/REWRITE_PLAN.md T4): every rhi_* call
 // is a one-line shim onto the active mare::engine::rhi::Device. The device is picked once,
 // before rhi_init - by --rhi=, MARE_RHI or the default "gl" - and never changes afterwards:
 // the handles a pass holds belong to the backend that made them.
@@ -102,6 +102,8 @@ float rhi_anisotropy(void) { return active().anisotropy(); }
 float rhi_anisotropy_max(void) { return active().anisotropy_max(); }
 void rhi_set_anisotropy(float level) { active().set_anisotropy(level); }
 void rhi_init(void) { active().init(); }
+void rhi_shutdown(void) { active().shutdown(); }
+void rhi_set_native_window(void *window, void *instance) { active().set_native_window(window, instance); }
 const char *rhi_info(void) { return active().info(); }
 int rhi_check_errors(const char *where) { return active().check_errors(where); }
 void rhi_frame_begin(int w, int h, float r, float g, float b) { active().frame_begin(w, h, r, g, b); }

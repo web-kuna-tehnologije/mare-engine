@@ -30,11 +30,10 @@ static inline float npf_wrap(float a) { while (a > 3.14159265f) a -= 6.28318531f
 #define NP_DRAG_LAT   3.40f     // the underwater body resisting sideslip
 #define NP_DRAG_YAW   2.10f     // and resisting rotation
 // Damage (0.22.17, P1.3). A 1000-tonne hull shrugs off a ball; a 90-tonne fusta does not, so
-// every blow is scaled by her displacement. Flooding grows with the holes she has below the
-// waterline and is only ever made worse - nothing pumps in a staged battle yet.
+// every blow is scaled by her displacement.
 #define NP_DMG_PER_HIT  0.070f  // hull damage from one ball on a 500-tonne hull: fifteen between wind and water hole her through
 #define NP_SHOT_DAMAGE 0.028f  // projectile balance; direct damage/ram/restored damage retain their existing units
-#define NP_FLOOD_RATE   0.020f  // of her volume a second, at hull damage 1
+#define NP_FLOOD_RATE   0.012f  // of her volume a second, at hull damage 1
 #define NP_SINK_AT      1.00f   // flooding at which she goes under
 // 0.22.28 ("make it hard to destroy masts - multiple hits needed"). This was 0.30 with a 1.30
 // multiplier on every hit aloft, so one ball put 0.091 into the rig and a mast went by the
@@ -69,6 +68,8 @@ static inline float npf_wrap(float a) { while (a > 3.14159265f) a -= 6.28318531f
 #define NP_RAM_DMG      0.16f
 #define NP_GROUND_DMG   0.03f   // per second hard aground, scaled by how far up the shelf
 #define NP_STRAND_SECS  4.0f    // hard aground this long and she is stuck fast
+#define NP_HEEL_WIND    0.075f  // 0.23.51: steady heel (rad) per unit wind strength, beam on, all plain sail, a ~300 t hull
+#define NP_HEEL_TURN    0.035f  // 0.23.51: outward heel (rad) in the hardest turn at full way
 #define NP_LEEWAY_K     0.22f   // 0.22.27: leeway acceleration per unit wind strength, beam on, all plain sail, no way on
 
 // A fire is the one thing in this model that is not deterministic in the hit, so it needs a
@@ -118,7 +119,9 @@ typedef struct body_t {
     float inv_m, inv_i;            // a static hull would be 0; every ship here has mass
     float cmd_v, cmd_h, cmd_turn;  // what the helm asked for
     float heel;                    // smoothed |yaw rate| x speed: how hard she is leaning
+    float lean;                    // 0.23.51: the steady heel (radians, same sign as roll) - wind on her canvas, outward in a turn
     float d_hull, d_rig, d_guns, d_flood;   // 0.22.17: the damage model (naval_physics.h)
+    float d_guns_bank[2];                   // port, starboard
     float flood_side;                       // signed accumulation of waterline damage by side
     float d_fire;                           // 0.22.19 (todo 152): how far she is alight
     float incoming_fire;                    // recent effective projectile hits, decays after six seconds
@@ -188,8 +191,8 @@ public:
         float settling = b.draft * 0.85f * npf_clamp(b.d_flood, 0.f, 1.f);
         *heave = b.heave + b.ground_lift + b.sink_drop - settling;
         *pitch = b.pitch + b.ground_pitch + b.sink_pitch;
-        *roll  = b.roll + b.roll_k + b.ground_roll + b.sink_roll
-               + npf_clamp(b.flood_side * 10.f, -1.f, 1.f) * npf_clamp(b.d_flood, 0.f, 1.f) * 0.35f;
+        *roll  = b.roll + b.roll_k + b.ground_roll + b.sink_roll + b.lean
+               + npf_clamp(b.flood_side * 10.f, -1.f, 1.f) * npf_clamp(b.d_flood, 0.f, 1.f) * 0.45f;
     }
     int poll_events(nphys_event_t *out, int max) {
         int n = nev_ < max ? nev_ : max;
@@ -204,6 +207,7 @@ public:
         if (!valid(id)) { *o = nphys_damage_t{}; return; }
         const body_t &b = b_[id];
         o->hull = b.d_hull; o->rig = b.d_rig; o->guns = b.d_guns; o->flood = b.d_flood;
+        o->guns_bank[0] = b.d_guns_bank[0]; o->guns_bank[1] = b.d_guns_bank[1];
         o->flood_side = b.flood_side;
         o->fire = b.d_fire; o->blew_up = b.blew_up;
         o->crew = b.crew01; o->ammo = b.ammo01;
@@ -226,6 +230,10 @@ public:
         b.d_hull = npf_clamp(d->hull, 0.f, 1.f);
         b.d_rig = npf_clamp(d->rig, 0.f, 1.f);
         b.d_guns = npf_clamp(d->guns, 0.f, 1.f);
+        b.d_guns_bank[0] = npf_clamp(d->guns_bank[0], 0.f, 1.f);
+        b.d_guns_bank[1] = npf_clamp(d->guns_bank[1], 0.f, 1.f);
+        if (b.d_guns > 0.f && b.d_guns_bank[0] == 0.f && b.d_guns_bank[1] == 0.f)
+            b.d_guns_bank[0] = b.d_guns_bank[1] = b.d_guns;
         b.d_flood = npf_clamp(d->flood, 0.f, 1.f);
         b.flood_side = npf_clamp(d->flood_side, -1.f, 1.f);
         b.masts_down = (int)(b.d_rig / NP_MAST_AT);
@@ -325,7 +333,7 @@ private:
     void collide_coast();
     void buoyancy();
     void shots_step();
-    void damage_add(int id, int where, float amount);   // 0.22.17 (P1.3)
+    void damage_add(int id, int where, float amount, int bank = -1); // -1 when side is unknown
     void damage_step(body_t &b, int id, float dt);
     int  wrecks_ = 0;
     float g_gravity_ = 9.81f / 2.47f;

@@ -403,8 +403,9 @@ void pipeline_bind(const rhi_pipeline_t *p) {
     if (p->patches && glPatchParameteri) glPatchParameteri(GL_PATCH_VERTICES, p->patches);
     if (p->depth_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
     glDepthMask(p->depth_write ? GL_TRUE : GL_FALSE);
-    if (p->blend == RHI_BLEND_ALPHA) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
-    else glDisable(GL_BLEND);
+    if (p->blend == RHI_BLEND_ALPHA) { glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+    else if (p->blend == RHI_BLEND_MAX) { glEnable(GL_BLEND); glBlendEquation(GL_MAX); }
+    else { glDisable(GL_BLEND); glBlendEquation(GL_FUNC_ADD); }
 }
 
 int uniform(const rhi_pipeline_t *p, const char *name) {

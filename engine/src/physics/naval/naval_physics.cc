@@ -144,6 +144,29 @@ void NavalPhysics::integrate(body_t &b) {
     // how hard she is leaning: the centripetal force on a hull in a turn, smoothed
     float want_heel = npf_clamp(fabsf(b.yr) * fabsf(vf) * 2.6f, 0.f, 1.f);
     b.heel += (want_heel - b.heel) * npf_clamp(2.5f * dt, 0.f, 1.f);
+    // The steady heel (0.23.51). The roll above is only the water's and the recoil's: a ship
+    // under a press of sail sat bolt upright on a beam reach. The wind's athwartships push
+    // on her canvas lays her over to leeward (nothing on a dead run, most on the beam, little
+    // under bare poles or with her rig shot away), and a hull answering her rudder heels
+    // outward in the turn. Both are eased in over a couple of seconds - she lies over, she
+    // does not snap.
+    static float heel_scale = -1.f;
+    if (heel_scale < 0.f) { const char *e = getenv("MARE_HEEL"); heel_scale = e ? (float)atof(e) : 1.f; }   // =0 off, >1 exaggerated (sign checks)
+    float lean = 0.f;
+    // a heavy hull stands up to her canvas: the heel falls off with the cube root of her
+    // displacement (~300 t is 1; a 1500 t great ship ~0.6, an 80 t fusta ~1.4)
+    float stiff = npf_clamp(cbrtf(300.f * b.inv_m), 0.55f, 1.4f);
+    if (!b.sunk && !b.stranded && !b.aground) {
+        if (wind_on_ && wstr_ > 0.01f) {
+            float across = wdx_ * rx + wdz_ * rz;        // + the wind blows towards her starboard side
+            float sail   = 0.12f + 0.88f * npf_clamp(b.canvas01, 0.f, 1.f) * (1.f - 0.6f * b.d_rig);
+            lean += NP_HEEL_WIND * npf_clamp(wstr_, 0.f, 1.6f) * across * sail * stiff;
+        }
+        // yr > 0 swings her bow to port, so she heels out to starboard
+        lean += (b.yr >= 0.f ? 1.f : -1.f) * NP_HEEL_TURN * want_heel * stiff;
+    }
+    lean = npf_clamp(lean * heel_scale, -0.2f, 0.2f);
+    b.lean += (lean - b.lean) * npf_clamp(0.9f * dt, 0.f, 1.f);
 }
 
 // Ship against ship: a broadphase on the bounding circle, then every disc of one hull against

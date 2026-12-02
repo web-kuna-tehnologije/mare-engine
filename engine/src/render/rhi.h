@@ -1,6 +1,6 @@
-// RHI: the API-agnostic render hardware interface. Every GL call the game makes goes through
-// this header; the active backend (rhi_gl.c today, Vulkan/DX12 later) is picked at compile time
-// in mare.c. v3's own drawing (debug draw, microui) stays inside the framework.
+// RHI: the API-agnostic render hardware interface. Every render call goes through this header;
+// select the active backend before initialization. The native Vulkan/DX12 bring-up pass owns
+// presentation but deliberately reports game features it has not implemented as unsupported.
 //
 // Design notes for future backends:
 // * Pipelines bake in blend/depth/primitive state at creation (no loose state switches).
@@ -27,7 +27,7 @@ typedef enum rhi_format_t {               // texture formats (grows with HDR/sRG
 // minified (an unmipmapped normal map aliases into per-pixel specular sparkle at distance)
 typedef enum rhi_filter_t { RHI_FILTER_NEAREST, RHI_FILTER_LINEAR, RHI_FILTER_MIPMAP } rhi_filter_t;
 typedef enum rhi_wrap_t   { RHI_WRAP_CLAMP, RHI_WRAP_REPEAT } rhi_wrap_t;
-typedef enum rhi_blend_t  { RHI_BLEND_NONE, RHI_BLEND_ALPHA } rhi_blend_t;
+typedef enum rhi_blend_t  { RHI_BLEND_NONE, RHI_BLEND_ALPHA, RHI_BLEND_MAX } rhi_blend_t;   // MAX: per-channel max(src, dst)
 typedef enum rhi_usage_t  { RHI_USAGE_STATIC, RHI_USAGE_STREAM } rhi_usage_t;
 
 // opaque handles: 'id' is backend-private, 0 = invalid
@@ -71,6 +71,10 @@ typedef struct rhi_geometry_t {
 
 // device
 void        rhi_init(void);                            // after the window/context exists
+void        rhi_shutdown(void);                        // before destroying the native window
+// Supply the native Win32 window before rhi_init when using Vulkan or DX12 (HWND, HINSTANCE).
+// The GL backend ignores these handles.
+void        rhi_set_native_window(void *window, void *instance);
 const char *rhi_info(void);                            // "<renderer> | <api version>" for logs
 int         rhi_check_errors(const char *where);       // logs pending backend errors, returns count
 
@@ -167,15 +171,12 @@ int rhi_tessellation_supported(void);
 // geometry stage (GL 3.2+): a pipeline with `gs` runs it between the vertex and fragment
 // stages. MARE_GEOM=0 disables it (every user has a vertex-only fallback).
 int rhi_geometry_shader_supported(void);
-// The Vulkan sky pass (docs/ROADMAP.md "port a real pass to Vulkan"): render the sky from a
-// 40-float std140 UBO into w*h RGBA8, offscreen, on the Vulkan device. Returns 1 when drawn,
-// 0 when the backend cannot (GL, or a build without glslangValidator). gfx/sky.cc compares
-// the result against the GL pass at start-up.
+// Vulkan-only offscreen sky comparison pass. Returns 1 when drawn and 0 when unavailable.
 int rhi_vk_sky_offscreen(const float *ubo40, int w, int h, unsigned char *rgba);
 
-// Backend selection (docs/REWRITE_PLAN.md T4/T8): "gl" (default), "vulkan", "dx12". Must be
-// called before rhi_init; also read from MARE_RHI. The non-GL backends are bring-up devices
-// today - they open the API, report the adapter and hand every draw to the GL device.
+// Backend selection: "gl" (default), "vulkan", "dx12". Must be called before rhi_init;
+// also read from MARE_RHI. Vulkan/DX12 currently present a native triangle pass only; the
+// game's remaining RHI calls report unsupported features and are never forwarded to GL.
 void        rhi_select(const char *backend);
 const char *rhi_backend(void);                       // the active backend's name
 

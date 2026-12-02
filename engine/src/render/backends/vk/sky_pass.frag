@@ -1,5 +1,5 @@
 #version 450
-// The sky pass in Vulkan dialect (docs/ROADMAP.md "port a real pass to Vulkan"): the SAME
+// The sky pass in Vulkan dialect (docs/archive/ROADMAP.md "port a real pass to Vulkan"): the SAME
 // algorithm as sky/sky.frag + common/color.glsl + common/clouds.glsl, with the loose GL
 // uniforms gathered into one std140 uniform block, compiled to SPIR-V by glslangValidator as
 // a build step (game/CMakeLists.txt, --vn into a header). The GL shader stays the production
