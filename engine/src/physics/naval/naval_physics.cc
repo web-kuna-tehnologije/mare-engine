@@ -2,6 +2,7 @@
 // assets, no globals from the rest of the game, which is what lets physics_test link it on its
 // own and prove the fixed step. 0.23.10: split by responsibility, see naval_internal.hh.
 #include "naval_internal.hh"
+#include <stdlib.h>
 
 namespace mare_liberum::sim {
 
