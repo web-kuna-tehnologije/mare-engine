@@ -11,6 +11,7 @@
 // interface, this file is where the compiler sends you first.
 
 #include "rhi_device.hh"
+#include "core/diag.h"
 
 #include <cstring>
 
@@ -22,7 +23,9 @@ struct NullDevice : Device {
     void        init() override {}
     const char *info() override { return "null device (no graphics API)"; }
     int         check_errors(const char *) override { return 0; }
-    void frame_begin(int, int, float, float, float) override {  }
+    rhi_frame_result_t frame_begin(int w, int h, float, float, float) override {
+        return w > 0 && h > 0 ? RHI_FRAME_READY : RHI_FRAME_SKIPPED;
+    }
     rhi_mem_t memory() override { return rhi_mem_t{}; }
     rhi_target_t target_make(int, int, rhi_format_t, int) override { return rhi_target_t{}; }
     rhi_target_t target_depth_make(int, int) override { return rhi_target_t{}; }
@@ -31,12 +34,16 @@ struct NullDevice : Device {
     void scissor(int, int, int, int) override {  }
     void scissor_off() override {  }
     void target_snapshot(const rhi_target_t *, rhi_texture_t *) override {  }
-    void target_snapshot_depth(const rhi_target_t *, rhi_texture_t *) override {  }
+    int target_snapshot_depth(const rhi_target_t *, rhi_texture_t *) override { return 0; }
     void target_free(rhi_target_t *) override {  }
     void target_begin(const rhi_target_t *, float, float, float) override {  }
     void target_resume(const rhi_target_t *) override {  }
     void backbuffer(int, int) override {  }
     void read_pixels(int, int, int, int, unsigned char *) override {  }
+    int target_read_rgba8(const rhi_target_t *, unsigned char *, size_t) override {
+        LOG_ERROR("rhi", "null device cannot read color targets");
+        return 0;
+    }
     void read_depth(const rhi_target_t *, float *) override {  }
     int tessellation_supported() override { return 0; }
     int geometry_shader_supported() override { return 0; }

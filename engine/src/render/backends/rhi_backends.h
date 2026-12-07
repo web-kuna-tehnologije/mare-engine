@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <climits>
 
 extern "C" {
 #include "core/diag.h"
@@ -19,10 +20,69 @@ namespace mare::engine::rhi {
 Device &gl_device();
 Device &vulkan_device();             // rhi_vk.cc
 Device &dx12_device();               // rhi_dx12.cc
+int vulkan_render_selftest_passed();  // diagnostic; does not imply game rendering support
+int vulkan_shadow_sampler_probe();    // 1 passed, 0 failed, -1 unavailable
+int vulkan_viewport_probe();
+int vulkan_viewport_failure_probe();
+int vulkan_resource_idle_failure_probe(int mode);
+int vulkan_frame_device_lost_probe();
+int vulkan_swapchain_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
+int vulkan_frame_failure_probe(int present); // diagnostic injection
+int vulkan_ui_present_failure_probe(); // diagnostic injection with an open UI frame
+int vulkan_out_of_date_probe(int count); // diagnostic injection before acquisition
+int vulkan_present_out_of_date_probe(int mode); // after submission: normal 0, zero extent 1, rebuild failure 2
+int vulkan_zero_extent_probe(); // diagnostic injection during swapchain rebuild
+int vulkan_initial_zero_extent_probe(int width, int height); // diagnostic injection before initialization
+int vulkan_shutdown_wait_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
+int vulkan_shutdown_device_lost_probe(); // diagnostic injection after real idle: 1 passed, 0 failed, -1 unavailable
+int vulkan_shadow_wait_failure_probe(); // diagnostic injection
+int vulkan_selftest_wait_failure_probe(); // diagnostic injection
+int vulkan_render_wait_failure_probe(int submission); // diagnostic injection
+int vulkan_sky_wait_failure_probe(); // diagnostic injection
+int vulkan_transfer_wait_failure_probe(int mode); // diagnostic injection: readback 0, initial upload 1, update 2
+int dx12_shadow_sampler_probe();      // 1 passed, 0 failed, -1 unavailable
+int dx12_geometry_probe();
+int dx12_geometry_signal_failure_probe();
+int dx12_present_failure_probe();     // diagnostic injection: 1 passed, 0 failed, -1 unavailable
+int dx12_device_removed_failure_probe(); // simulated fence removal and reason reporting
+int dx12_signal_failure_probe();      // diagnostic injection: 1 passed, 0 failed, -1 unavailable
+int dx12_shutdown_wait_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
+int dx12_shutdown_device_removed_probe(); // simulated removal after real GPU idle
+int dx12_transfer_wait_failure_probe(const rhi_texture_t *); // diagnostic injection
+int dx12_texture_update_failure_probe(rhi_texture_t *, int depth);
+int dx12_depth_read_failure_probe();
+int dx12_mip_wait_failure_probe(const rhi_texture_t *); // diagnostic injection
+int dx12_shadow_wait_failure_probe(); // diagnostic injection
+unsigned long long vulkan_native_present_count();
+unsigned long long dx12_native_present_count();
+int vulkan_texture_readback(const rhi_texture_t *, unsigned char *, size_t);
+int vulkan_texture_mip_readback(const rhi_texture_t *, unsigned, unsigned char *, size_t);
+int dx12_texture_readback(const rhi_texture_t *, unsigned char *, size_t);
+int dx12_texture_mip_readback(const rhi_texture_t *, unsigned, unsigned char *, size_t);
+int dx12_debug_errors();
+unsigned dx12_mip_pipeline_count();
 
 // Shared honest fallback for native backends: only each backend's implemented pass can draw.
 // Unsupported RHI calls return invalid/empty values and emit one clear error, never GL work.
 struct UnsupportedDevice : Device {
+    rhi_frame_result_t frame_end() override {
+        unsupported("native frame end");
+        return RHI_FRAME_ERROR;
+    }
+
+    int check_errors(const char *where) override {
+        int unsupported_count = pending_unsupported_;
+        int backend_count = pending_backend_errors_;
+        int count = unsupported_count > INT_MAX - backend_count
+            ? INT_MAX : unsupported_count + backend_count;
+        pending_unsupported_ = 0;
+        pending_backend_errors_ = 0;
+        if (count)
+            LOG_ERROR("rhi", "%s: %d unsupported RHI call(s), %d backend error(s) since the last check at %s",
+                      backend_name(), unsupported_count, backend_count, where ? where : "(unknown)");
+        return count;
+    }
+
     void set_native_window(void *window, void *instance) override {
         native_window_ = window;
         native_instance_ = instance;
@@ -36,12 +96,13 @@ struct UnsupportedDevice : Device {
     void scissor(int, int, int, int) override { unsupported("scissor"); }
     void scissor_off() override { unsupported("scissor disable"); }
     void target_snapshot(const rhi_target_t *, rhi_texture_t *) override { unsupported("target snapshot"); }
-    void target_snapshot_depth(const rhi_target_t *, rhi_texture_t *) override { unsupported("depth snapshot"); }
+    int target_snapshot_depth(const rhi_target_t *, rhi_texture_t *) override { unsupported("depth snapshot"); return 0; }
     void target_free(rhi_target_t *) override { unsupported("target destroy"); }
     void target_begin(const rhi_target_t *, float, float, float) override { unsupported("offscreen target"); }
     void target_resume(const rhi_target_t *) override { unsupported("target resume"); }
     void backbuffer(int, int) override { unsupported("backbuffer bind"); }
     void read_pixels(int, int, int, int, unsigned char *) override { unsupported("pixel readback"); }
+    int target_read_rgba8(const rhi_target_t *, unsigned char *, size_t) override { unsupported("target color readback"); return 0; }
     void read_depth(const rhi_target_t *, float *) override { unsupported("depth readback"); }
     int tessellation_supported() override { return 0; }
     int geometry_shader_supported() override { return 0; }
@@ -91,7 +152,17 @@ struct UnsupportedDevice : Device {
 protected:
     void *native_window_ = nullptr;
     void *native_instance_ = nullptr;
+    struct ErrorCheckpoint { int unsupported, backend; };
+    ErrorCheckpoint error_checkpoint() const { return {pending_unsupported_, pending_backend_errors_}; }
+    void record_unreported_failure(ErrorCheckpoint before) {
+        if (before.unsupported == pending_unsupported_ && before.backend == pending_backend_errors_)
+            record_backend_error();
+    }
+    void record_backend_error() {
+        if (pending_backend_errors_ < INT_MAX) ++pending_backend_errors_;
+    }
     void unsupported(const char *operation) {
+        if (pending_unsupported_ < INT_MAX) ++pending_unsupported_;
         for (int i = 0; i < unsupported_count_; ++i)
             if (!strcmp(unsupported_ops_[i], operation)) return;
         if (unsupported_count_ >= 32) return;
@@ -102,6 +173,8 @@ protected:
 private:
     char unsupported_ops_[32][40] = {};
     int unsupported_count_ = 0;
+    int pending_unsupported_ = 0;
+    int pending_backend_errors_ = 0;
 };
 
 }  // namespace mare::engine::rhi

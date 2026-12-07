@@ -3,8 +3,8 @@
 // microui (rxi, MIT - vendored at ext/ext-ui/ext-microui) with a context, an input feed and a
 // renderer the engine owns. It used to come through the v3 framework: v3 created the context,
 // fed it GLFW input and drew its command list with raw GL. All three now live here, and the
-// drawing goes through the RHI like every other pass, so the UI works on whichever backend is
-// selected and the editor can use it as readily as the game.
+// drawing goes through the RHI like every other pass. A backend must support the UI pipelines
+// and resources before the editor or game can use it.
 //
 // Usage, once a frame:
 //     mare::ui::init();                       // after the RHI has a device (once)
@@ -22,11 +22,12 @@ extern "C" {
 }
 
 namespace mare::platform { class Input; }
+struct rhi_target_t;
 
 namespace mare::ui {
 
-bool init();                         // atlas texture + pipeline through the RHI; false if it could not
-void shutdown();
+bool init();                         // false if any renderer resource could not be created
+void shutdown();                     // releases resources, including after a partial initialization
 mu_Context *context();               // NULL until init()
 
 // One frame. feed() turns an Input's state into microui's events (mouse, wheel, the keys a UI
@@ -34,6 +35,7 @@ mu_Context *context();               // NULL until init()
 void feed(const platform::Input &in, int window_w, int window_h);
 void begin();
 void end_and_draw(int fb_w, int fb_h);
+void end_and_draw_to_target(const rhi_target_t *target);
 
 // A container that exists without creating it (the game asks before drawing into one).
 mu_Container *exists(mu_Context *ctx, const char *name);

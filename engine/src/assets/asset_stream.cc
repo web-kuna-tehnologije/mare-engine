@@ -7,6 +7,10 @@
 namespace mare::assets {
 
 void AssetRegistry::set_upload_hook(void (*hook)(asset_t *a, int lod)) { upload_hook = hook; }
+void AssetRegistry::stop_streaming() {
+    stopping.store(true, std::memory_order_release);
+    upload_hook = nullptr;
+}
 unsigned AssetRegistry::generation(void) { return asset_gen; }
 
 unsigned char *AssetRegistry::asset_read_bin(const char *path, size_t *n) {
@@ -34,6 +38,7 @@ void AssetRegistry::asset_stage_upload(void *p) {   // MAIN lane: one LOD per jo
 size_t AssetRegistry::lod0_trimmed_bytes(void) { return lod_trimmed_bytes; }
 
 void AssetRegistry::upload_lod(asset_t *a, int lod) {
+    if (streaming_stopped()) return;
     if (!a || a->state != ASSET_LOADED || lod < 0 || lod >= a->nlods) return;
     // Restore trimmed CPU data without discarding the coarser GPU meshes still being drawn.
     if (a->lod[lod].trimmed && !a->lod[lod].verts) {
@@ -50,6 +55,17 @@ void AssetRegistry::upload_lod(asset_t *a, int lod) {
 void AssetRegistry::asset_stage_commit(void *p) {   // MAIN lane: publish the result
     asset_job_t *j = (asset_job_t *)p;
     asset_t *a = j->a, *t = &j->tmp;
+    if (streaming_stopped()) {
+        asset_images_free(t);
+        for (int i = 0; i < ASSET_MAX_LODS; ++i) {
+            free(t->lod[i].verts); free(t->lod[i].idx);
+        }
+        if (j->reload_lod >= 0) a->reload_lod = 0;
+        else a->state = ASSET_UNLOADED;
+        a->stage = 0;
+        free(j);
+        return;
+    }
     const asset_desc_t *d = &a->desc;
     if (j->reload_lod >= 0) {
         int l = j->reload_lod;
@@ -112,14 +128,14 @@ void AssetRegistry::asset_stage_build(void *p) {    // DECODE lane: parse, decod
     asset_t *t = &j->tmp;
     gltf_model_t models[ASSET_MAX_LODS]; int nmodels = 0;
     memset(models, 0, sizeof models);
-    for (int i = 0; i < j->nfiles && j->ok; ++i) {
+    for (int i = 0; i < j->nfiles && j->ok && !j->owner->streaming_stopped(); ++i) {
         if (!gltf_load_memory(j->bytes[i], j->size[i], t->desc.dir, &models[nmodels])) {
             snprintf(t->error, sizeof t->error, "%s: %s", j->path[i] + strlen(t->desc.dir) + 1, models[nmodels].error); j->ok = 0; break;
         }
         nmodels++;
     }
     for (int i = 0; i < j->nfiles; ++i) { free(j->bytes[i]); j->bytes[i] = NULL; }
-    if (j->ok) j->ok = asset_build_models(t, models, j->model_of);
+    if (j->ok && !j->owner->streaming_stopped()) j->ok = asset_build_models(t, models, j->model_of);
     for (int i = 0; i < nmodels; ++i) gltf_free(&models[i]);
     j->a->stage = 3;
     jobs_submit(JOB_LANE_MAIN, cb_stage_commit, j, 0);
@@ -127,7 +143,7 @@ void AssetRegistry::asset_stage_build(void *p) {    // DECODE lane: parse, decod
 
 void AssetRegistry::asset_stage_read(void *p) {     // IO lane: pull every distinct file into memory
     asset_job_t *j = (asset_job_t *)p;
-    for (int i = 0; i < j->nfiles && j->ok; ++i) {
+    for (int i = 0; i < j->nfiles && j->ok && !j->owner->streaming_stopped(); ++i) {
         j->bytes[i] = asset_read_bin(j->path[i], &j->size[i]);
         if (!j->bytes[i]) { snprintf(j->tmp.error, sizeof j->tmp.error, "%s: cannot read '%s'", j->path[i] + strlen(j->tmp.desc.dir) + 1, j->path[i]); j->ok = 0; }
     }
@@ -137,11 +153,15 @@ void AssetRegistry::asset_stage_read(void *p) {     // IO lane: pull every disti
 
 void AssetRegistry::request(asset_t *a, int reload_lod) {
     if (!a) return;
+    if (streaming_stopped()) {
+        LOG_ERROR("asset", "cannot request '%s': asset streaming has stopped", a->desc.name);
+        return;
+    }
     if (reload_lod < 0) { if (a->state != ASSET_UNLOADED) return; }
     else if (a->state != ASSET_LOADED || a->reload_lod || reload_lod >= a->nlods) return;
     const asset_desc_t *d = &a->desc;
     asset_job_t *j = (asset_job_t *)calloc(1, sizeof *j);
-    j->a = a; j->tmp.desc = *d; j->t0 = diag_now(); j->ok = 1; j->reload_lod = reload_lod;
+    j->owner = this; j->a = a; j->tmp.desc = *d; j->t0 = diag_now(); j->ok = 1; j->reload_lod = reload_lod;
     // each distinct file once (LODs by node name share one GLB)
     for (int i = 0; i < d->nlods; ++i) {
         j->model_of[i] = -1;

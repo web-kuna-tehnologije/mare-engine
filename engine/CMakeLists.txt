@@ -212,9 +212,13 @@ if(MARE_GLFW_OK)
         add_custom_command(OUTPUT "${VK_SPV_DIR}/vk_sky_frag_spv.h"
             COMMAND "${MARE_GLSLANG}" -V --vn vk_sky_frag_spv "${VK_SRC}/sky_pass.frag" -o "${VK_SPV_DIR}/vk_sky_frag_spv.h"
             DEPENDS "${VK_SRC}/sky_pass.frag" COMMENT "GLSL -> SPIR-V: Vulkan offscreen sky fragment shader")
+        add_custom_command(OUTPUT "${VK_SPV_DIR}/vk_shadow_probe_spv.h"
+            COMMAND "${MARE_GLSLANG}" -V --vn vk_shadow_probe_spv "${VK_SRC}/shadow_probe.comp" -o "${VK_SPV_DIR}/vk_shadow_probe_spv.h"
+            DEPENDS "${VK_SRC}/shadow_probe.comp" COMMENT "GLSL -> SPIR-V: Vulkan shadow sampler probe")
         target_sources(mare_render_backends PRIVATE
             "${VK_SPV_DIR}/vk_native_vert_spv.h" "${VK_SPV_DIR}/vk_native_frag_spv.h"
-            "${VK_SPV_DIR}/vk_sky_vert_spv.h" "${VK_SPV_DIR}/vk_sky_frag_spv.h")
+            "${VK_SPV_DIR}/vk_sky_vert_spv.h" "${VK_SPV_DIR}/vk_sky_frag_spv.h"
+            "${VK_SPV_DIR}/vk_shadow_probe_spv.h")
         target_include_directories(mare_render_backends PRIVATE "${VK_SPV_DIR}")
         target_compile_definitions(mare_render_backends PRIVATE MARE_VK_SKY_SPV=1 MARE_VK_NATIVE_PASS_SPV=1)
         message(STATUS "Vulkan GLSL -> SPIR-V passes: ${MARE_GLSLANG}")
@@ -245,9 +249,181 @@ if(MARE_GLFW_OK)
                 COMMENT "DX12: embedding ${stage} native pass shader")
             target_sources(mare_render_backends PRIVATE "${DX12_SPV_DIR}/dx12_${stage}.h")
         endforeach()
+        foreach(stage vs ps)
+            add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_geometry_${stage}.dxil"
+                COMMAND "${MARE_DXC}" -T ${stage}_6_0 -E ${stage}_main -Fo
+                    "${DX12_SPV_DIR}/dx12_geometry_${stage}.dxil"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/dx12/geometry_probe.hlsl"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/dx12/geometry_probe.hlsl"
+                COMMENT "DX12: compiling ${stage} geometry probe")
+            add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_geometry_${stage}.h"
+                COMMAND "${Python3_EXECUTABLE}" "${DX12_TOOL}" "${DX12_SPV_DIR}/dx12_geometry_${stage}.dxil"
+                    "${DX12_SPV_DIR}/dx12_geometry_${stage}.h" dx12_geometry_${stage}_dxil
+                DEPENDS "${DX12_SPV_DIR}/dx12_geometry_${stage}.dxil" "${DX12_TOOL}"
+                COMMENT "DX12: embedding ${stage} geometry probe")
+            target_sources(mare_render_backends PRIVATE "${DX12_SPV_DIR}/dx12_geometry_${stage}.h")
+        endforeach()
+        foreach(stage vs ps)
+            add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_mip_${stage}.dxil"
+                COMMAND "${MARE_DXC}" -T ${stage}_6_0 -E ${stage}_main -Fo
+                    "${DX12_SPV_DIR}/dx12_mip_${stage}.dxil"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/dx12/mipmap.hlsl"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/dx12/mipmap.hlsl"
+                COMMENT "DX12: compiling ${stage} mipmap shader")
+            add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_mip_${stage}.h"
+                COMMAND "${Python3_EXECUTABLE}" "${DX12_TOOL}" "${DX12_SPV_DIR}/dx12_mip_${stage}.dxil"
+                    "${DX12_SPV_DIR}/dx12_mip_${stage}.h" dx12_mip_${stage}_dxil
+                DEPENDS "${DX12_SPV_DIR}/dx12_mip_${stage}.dxil" "${DX12_TOOL}"
+                COMMENT "DX12: embedding ${stage} mipmap shader")
+            target_sources(mare_render_backends PRIVATE "${DX12_SPV_DIR}/dx12_mip_${stage}.h")
+        endforeach()
+        add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_shadow_probe.dxil"
+            COMMAND "${MARE_DXC}" -T cs_6_0 -E main -Fo "${DX12_SPV_DIR}/dx12_shadow_probe.dxil"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/dx12/shadow_probe.hlsl"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends/dx12/shadow_probe.hlsl"
+            COMMENT "DX12: compiling shadow sampler probe")
+        add_custom_command(OUTPUT "${DX12_SPV_DIR}/dx12_shadow_probe.h"
+            COMMAND "${Python3_EXECUTABLE}" "${DX12_TOOL}" "${DX12_SPV_DIR}/dx12_shadow_probe.dxil"
+                "${DX12_SPV_DIR}/dx12_shadow_probe.h" dx12_shadow_probe_dxil
+            DEPENDS "${DX12_SPV_DIR}/dx12_shadow_probe.dxil" "${DX12_TOOL}"
+            COMMENT "DX12: embedding shadow sampler probe")
+        target_sources(mare_render_backends PRIVATE "${DX12_SPV_DIR}/dx12_shadow_probe.h")
         target_include_directories(mare_render_backends PRIVATE "${DX12_SPV_DIR}")
         target_compile_definitions(mare_render_backends PRIVATE MARE_DX12_NATIVE_PASS=1)
         message(STATUS "DX12 native pass shaders: ${MARE_DXC}")
+    endif()
+
+    option(MARE_EXPERIMENTAL_NATIVE_UI "Build experimental native UI shader packages" OFF)
+    option(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES "Build experimental native game shader packages" OFF)
+    if(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES AND NOT MARE_EXPERIMENTAL_NATIVE_UI)
+        message(FATAL_ERROR "Experimental native game passes currently require experimental native UI")
+    endif()
+    if(MARE_EXPERIMENTAL_NATIVE_UI)
+        find_program(MARE_SPIRV_CROSS spirv-cross HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "${MARE_VULKAN_SDK_BIN}")
+        find_program(MARE_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "${MARE_VULKAN_SDK_BIN}")
+        if(NOT WIN32 OR NOT MARE_VULKAN_INCLUDE OR NOT MARE_GLSLANG OR NOT MARE_SPIRV_CROSS OR
+           NOT MARE_SPIRV_VAL OR NOT MARE_DXC OR NOT Python3_Interpreter_FOUND)
+            message(FATAL_ERROR "Experimental native UI requires Windows, Vulkan headers, Python, glslangValidator, spirv-cross, spirv-val and dxc")
+        endif()
+        set(MARE_NATIVE_UI_DIR "${CMAKE_CURRENT_BINARY_DIR}/native_ui")
+        set(MARE_NATIVE_UI_HEADER "${MARE_NATIVE_UI_DIR}/native_ui_shaders.h")
+        set(MARE_NATIVE_UI_TOOL "${MARE_ROOT}/tools/native_ui_shader_embed.py")
+        set(MARE_NATIVE_UI_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ui.cc")
+        set(MARE_NATIVE_DEBUG_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/render/debug_draw.cc")
+        file(MAKE_DIRECTORY "${MARE_NATIVE_UI_DIR}")
+        add_custom_command(OUTPUT "${MARE_NATIVE_UI_HEADER}"
+            COMMAND "${Python3_EXECUTABLE}" "${MARE_NATIVE_UI_TOOL}"
+                --ui-source "${MARE_NATIVE_UI_SOURCE}" --debug-source "${MARE_NATIVE_DEBUG_SOURCE}"
+                --output "${MARE_NATIVE_UI_HEADER}"
+                --glslang "${MARE_GLSLANG}" --spirv-cross "${MARE_SPIRV_CROSS}"
+                --spirv-val "${MARE_SPIRV_VAL}" --dxc "${MARE_DXC}"
+            DEPENDS "${MARE_NATIVE_UI_SOURCE}" "${MARE_NATIVE_DEBUG_SOURCE}" "${MARE_NATIVE_UI_TOOL}"
+                "${MARE_ROOT}/tools/native_pipeline_compile.py"
+                "${MARE_ROOT}/tools/native_shader_embed.py"
+                "${MARE_ROOT}/tools/native_shader_inputs.py"
+                "${MARE_ROOT}/tools/native_shader_bindings.py"
+            COMMENT "Compiling exact UI and debug draw shaders for experimental native backends"
+            VERBATIM)
+        target_sources(mare_render_backends PRIVATE "${MARE_NATIVE_UI_HEADER}")
+        target_include_directories(mare_render_backends PRIVATE
+            "${MARE_NATIVE_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends")
+        target_compile_definitions(mare_render_backends PRIVATE MARE_EXPERIMENTAL_NATIVE_UI=1)
+    endif()
+    if(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES)
+        set(MARE_GAME_SHADER_ROOT "${MARE_ROOT}/game/assets/shaders")
+        set(MARE_WAKE_SOURCE "${MARE_ROOT}/game/src/gfx/wake.cc")
+        set(MARE_ICONS_SOURCE "${MARE_ROOT}/game/src/gfx/icons.cc")
+        set(MARE_PROXY_SOURCE "${MARE_ROOT}/game/src/gfx/occquery.cc")
+        set(MARE_HDR_SOURCE "${MARE_ROOT}/game/src/gfx/hdr.cc")
+        set(MARE_MESH_SOURCE "${MARE_ROOT}/game/src/gfx/gpu.cc")
+        set(MARE_SEA_SOURCE "${MARE_ROOT}/game/src/gfx/sea.cc")
+        set(MARE_TERRAIN_SOURCE "${MARE_ROOT}/game/src/gfx/terrain.cc")
+        set(MARE_SKY_SOURCE "${MARE_ROOT}/game/src/gfx/sky.cc")
+        set(MARE_PARTICLES_SOURCE "${MARE_ROOT}/game/src/gfx/particles.cc")
+        set(MARE_DETAIL_SOURCE "${MARE_ROOT}/game/src/gfx/staged_scene.cc")
+        set(MARE_WEATHER_SOURCE "${MARE_ROOT}/game/src/game/weather.cc")
+        set(MARE_RESEARCH_SOURCE "${MARE_ROOT}/game/src/ui/research_rml_shader.hh")
+        if(NOT EXISTS "${MARE_GAME_SHADER_ROOT}/fx/wake_stamp.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/fx/wake_stamp.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/common/fullscreen.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/fx/wake_decay.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/icons/icons.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/icons/icons.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/occquery/proxy.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/occquery/proxy.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/hdr/tonemap.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/hdr/ao.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/hdr/bright.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/hdr/blur.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/hdr/fxaa.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/fx/puff.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/fx/puff.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/fx/volsmoke.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/detailview/clouds.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/weather/rain.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/meshes/depth.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/meshes/depth.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/sea/sea_detail.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/sea/sea.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/sea/sea.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/terrain/terrain.vert" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/terrain/terrain.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/terrain/material_hash_probe.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/terrain/rgba_copy_probe.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/sky/sky.frag" OR
+           NOT EXISTS "${MARE_GAME_SHADER_ROOT}/sky/overhead.frag" OR
+           NOT EXISTS "${MARE_WAKE_SOURCE}" OR NOT EXISTS "${MARE_ICONS_SOURCE}" OR
+           NOT EXISTS "${MARE_PROXY_SOURCE}" OR NOT EXISTS "${MARE_HDR_SOURCE}" OR
+           NOT EXISTS "${MARE_MESH_SOURCE}" OR NOT EXISTS "${MARE_SEA_SOURCE}" OR
+           NOT EXISTS "${MARE_TERRAIN_SOURCE}" OR NOT EXISTS "${MARE_SKY_SOURCE}" OR
+           NOT EXISTS "${MARE_PARTICLES_SOURCE}" OR NOT EXISTS "${MARE_DETAIL_SOURCE}" OR
+           NOT EXISTS "${MARE_WEATHER_SOURCE}" OR NOT EXISTS "${MARE_RESEARCH_SOURCE}")
+            message(FATAL_ERROR "Experimental native game passes require the Mare game shader sources")
+        endif()
+        file(GLOB_RECURSE MARE_GAME_SHADER_INCLUDES CONFIGURE_DEPENDS "${MARE_GAME_SHADER_ROOT}/*.glsl")
+        set(MARE_NATIVE_GAME_HEADER "${MARE_NATIVE_UI_DIR}/native_game_shaders.h")
+        add_custom_command(OUTPUT "${MARE_NATIVE_GAME_HEADER}"
+            COMMAND "${Python3_EXECUTABLE}" "${MARE_ROOT}/tools/native_game_shader_embed.py"
+                --shader-root "${MARE_GAME_SHADER_ROOT}" --wake-source "${MARE_WAKE_SOURCE}"
+                --icons-source "${MARE_ICONS_SOURCE}" --proxy-source "${MARE_PROXY_SOURCE}"
+                --hdr-source "${MARE_HDR_SOURCE}" --mesh-source "${MARE_MESH_SOURCE}"
+                --sea-source "${MARE_SEA_SOURCE}" --terrain-source "${MARE_TERRAIN_SOURCE}"
+                --sky-source "${MARE_SKY_SOURCE}"
+                --output "${MARE_NATIVE_GAME_HEADER}" --glslang "${MARE_GLSLANG}"
+                --spirv-cross "${MARE_SPIRV_CROSS}" --spirv-val "${MARE_SPIRV_VAL}" --dxc "${MARE_DXC}"
+            DEPENDS "${MARE_GAME_SHADER_ROOT}/fx/wake_stamp.vert"
+                "${MARE_GAME_SHADER_ROOT}/fx/wake_stamp.frag"
+                "${MARE_GAME_SHADER_ROOT}/common/fullscreen.vert"
+                "${MARE_GAME_SHADER_ROOT}/fx/wake_decay.frag"
+                "${MARE_GAME_SHADER_ROOT}/icons/icons.vert" "${MARE_GAME_SHADER_ROOT}/icons/icons.frag"
+                "${MARE_GAME_SHADER_ROOT}/occquery/proxy.vert" "${MARE_GAME_SHADER_ROOT}/occquery/proxy.frag"
+                "${MARE_GAME_SHADER_ROOT}/hdr/tonemap.frag"
+                "${MARE_GAME_SHADER_ROOT}/hdr/ao.frag" "${MARE_GAME_SHADER_ROOT}/hdr/bright.frag"
+                "${MARE_GAME_SHADER_ROOT}/hdr/blur.frag" "${MARE_GAME_SHADER_ROOT}/hdr/fxaa.frag"
+                "${MARE_GAME_SHADER_ROOT}/fx/puff.vert" "${MARE_GAME_SHADER_ROOT}/fx/puff.frag"
+                "${MARE_GAME_SHADER_ROOT}/fx/volsmoke.frag" "${MARE_GAME_SHADER_ROOT}/detailview/clouds.frag"
+                "${MARE_GAME_SHADER_ROOT}/weather/rain.frag"
+                "${MARE_GAME_SHADER_ROOT}/meshes/depth.vert" "${MARE_GAME_SHADER_ROOT}/meshes/depth.frag"
+                "${MARE_GAME_SHADER_ROOT}/meshes/meshes.vert" "${MARE_GAME_SHADER_ROOT}/meshes/meshes.frag"
+                "${MARE_GAME_SHADER_ROOT}/meshes/smoke.frag"
+                "${MARE_GAME_SHADER_ROOT}/meshes/rope.vert" "${MARE_GAME_SHADER_ROOT}/meshes/rope.geom"
+                "${MARE_GAME_SHADER_ROOT}/sea/sea_detail.vert" "${MARE_GAME_SHADER_ROOT}/sea/sea.frag"
+                "${MARE_GAME_SHADER_ROOT}/sea/sea.vert"
+                "${MARE_GAME_SHADER_ROOT}/terrain/terrain.vert" "${MARE_GAME_SHADER_ROOT}/terrain/terrain.frag"
+                "${MARE_GAME_SHADER_ROOT}/terrain/material_hash_probe.frag"
+                "${MARE_GAME_SHADER_ROOT}/terrain/rgba_copy_probe.frag"
+                "${MARE_GAME_SHADER_ROOT}/sky/sky.frag" "${MARE_GAME_SHADER_ROOT}/sky/overhead.frag"
+                ${MARE_GAME_SHADER_INCLUDES} "${MARE_WAKE_SOURCE}" "${MARE_ICONS_SOURCE}" "${MARE_PROXY_SOURCE}"
+                "${MARE_HDR_SOURCE}" "${MARE_MESH_SOURCE}" "${MARE_SEA_SOURCE}" "${MARE_TERRAIN_SOURCE}"
+                "${MARE_SKY_SOURCE}" "${MARE_PARTICLES_SOURCE}" "${MARE_DETAIL_SOURCE}"
+                "${MARE_WEATHER_SOURCE}" "${MARE_RESEARCH_SOURCE}"
+                "${MARE_ROOT}/tools/native_game_shader_embed.py"
+                "${MARE_ROOT}/tools/native_shader_embed.py" "${MARE_ROOT}/tools/native_shader_inputs.py"
+                "${MARE_ROOT}/tools/native_pipeline_compile.py" "${MARE_ROOT}/tools/native_shader_bindings.py"
+            COMMENT "Compiling exact experimental game shaders"
+            VERBATIM)
+        target_sources(mare_render_backends PRIVATE "${MARE_NATIVE_GAME_HEADER}")
+        target_compile_definitions(mare_render_backends PRIVATE MARE_EXPERIMENTAL_NATIVE_GAME_PASSES=1)
     endif()
 endif()
 
@@ -259,6 +435,19 @@ if(MARE_BUILD_NATIVE_PASS_SMOKE)
         add_executable(mare_native_pass_smoke src/render/backends/native_pass_smoke.cc)
         target_link_libraries(mare_native_pass_smoke PRIVATE mare_render_backends mare_platform_glfw)
         mare_apply_common_flags(mare_native_pass_smoke)
+        if(MARE_EXPERIMENTAL_NATIVE_UI)
+            target_compile_definitions(mare_native_pass_smoke PRIVATE MARE_EXPERIMENTAL_NATIVE_UI=1)
+            add_executable(mare_native_ui_smoke src/render/backends/native_ui_smoke.cc "${MARE_NATIVE_UI_HEADER}")
+            target_include_directories(mare_native_ui_smoke PRIVATE
+                "${MARE_NATIVE_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/render/backends")
+            target_link_libraries(mare_native_ui_smoke PRIVATE mare_render_backends mare_platform_glfw)
+            mare_apply_common_flags(mare_native_ui_smoke)
+            if(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES)
+                add_executable(mare_native_game_smoke src/render/backends/native_game_smoke.cc)
+                target_link_libraries(mare_native_game_smoke PRIVATE mare_render_backends mare_platform_glfw)
+                mare_apply_common_flags(mare_native_game_smoke)
+            endif()
+        endif()
     else()
         message(FATAL_ERROR "MARE_BUILD_NATIVE_PASS_SMOKE requires Windows and the GLFW render backend")
     endif()

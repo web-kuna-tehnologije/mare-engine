@@ -146,7 +146,8 @@ int EngineContext::open_asset_stores(int *store_count, int *extra_count) {
     // Load fitted fleet descriptors first: a same-name build/ship_refit entry
     // below is an intentional override, not a second registry entry.
     if (!getenv("MARE_SHIP_ASSETS")) {
-      for (const char *generation : {"gen1_runtime", "gen2_runtime", "gen3_runtime", "gen4_runtime"}) {
+      for (const char *generation : {"gen1_runtime", "gen2_runtime", "gen3_runtime", "gen4_runtime",
+                                     "gen5_runtime", "gen6_runtime"}) {
         const fs::path fitted_dirs[] = {
             fs::path("game/assets/ships") / generation, fs::path("../../game/assets/ships") / generation,
             fs::path(asset_root()) / "ships" / generation

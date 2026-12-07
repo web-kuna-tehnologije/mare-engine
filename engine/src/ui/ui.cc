@@ -564,7 +564,6 @@ int image_make(int w, int h, const unsigned char *rgba) {
 void image_free(int image) {
     if (image <= 0 || (size_t)image >= g_images.size() || !g_images[image].id) return;
     rhi_texture_destroy(&g_images[image]);
-    g_images[image] = rhi_texture_t{};
 }
 void draw_image(mu_Context *ctx, int image, mu_Rect r, float u0, float v0, float u1, float v1, mu_Color tint) {
     if (!ctx || image <= 0) return;
@@ -579,6 +578,12 @@ void draw_image(mu_Context *ctx, int image, mu_Rect r, float u0, float v0, float
 
 bool init() {
     if (g_ready) return true;
+    bool images_remain = false;
+    for (size_t i = 1; i < g_images.size(); ++i) images_remain |= g_images[i].id != 0;
+    if (g_atlas.id || g_prg.id || g_img_prg.id || g_geo.vao || g_verts || images_remain) {
+        LOG_ERROR("ui", "cannot initialize UI while previous renderer resources remain");
+        return false;
+    }
     // the alpha sheet as RGBA: white everywhere, the sheet's value as alpha
     mare_ui_atlas_size(&ATLAS_WIDTH, &ATLAS_HEIGHT);
     mare_ui_atlas_ids(&ATLAS_WHITE, &ATLAS_FONT);
@@ -589,6 +594,10 @@ bool init() {
         rgba_px[i * 4 + 0] = 255; rgba_px[i * 4 + 1] = 255; rgba_px[i * 4 + 2] = 255; rgba_px[i * 4 + 3] = atlas_texture[i];
     }
     g_atlas = rhi_texture_make(ATLAS_WIDTH, ATLAS_HEIGHT, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, rgba_px);
+    if (!g_atlas.id) {
+        LOG_ERROR("ui", "failed to create UI atlas");
+        return false;
+    }
 
     static const rhi_attr_t attrs[] = { { "a_pos", 0, 2, 0, 0 }, { "a_uv", 0, 2, 8, 0 }, { "a_col", 0, 4, 16, 0 } };
     static const rhi_layout_t layout = { attrs, 3, { VFLOATS * (int)sizeof(float), 0 } };
@@ -597,12 +606,31 @@ bool init() {
     pd.vs = UI_VS; pd.fs = UI_FS; pd.layout = &layout; pd.uniforms = unis;
     pd.depth_test = 0; pd.depth_write = 0; pd.blend = RHI_BLEND_ALPHA;
     g_prg = rhi_pipeline_make(&pd);
+    if (!g_prg.id) {
+        LOG_ERROR("ui", "failed to create UI atlas pipeline");
+        shutdown();
+        return false;
+    }
     pd.fs = IMG_FS;
     g_img_prg = rhi_pipeline_make(&pd);
+    if (!g_img_prg.id) {
+        LOG_ERROR("ui", "failed to create UI image pipeline");
+        shutdown();
+        return false;
+    }
 
     g_verts = (float *)malloc((size_t)MAX_VERTS * VFLOATS * sizeof(float));
-    if (!g_verts) return false;
+    if (!g_verts) {
+        LOG_ERROR("ui", "failed to allocate UI vertex buffer");
+        shutdown();
+        return false;
+    }
     g_geo = rhi_geometry_make(&layout, g_verts, 6, nullptr, 0);   // grown by geometry_update
+    if (!g_geo.vao) {
+        LOG_ERROR("ui", "failed to create UI geometry");
+        shutdown();
+        return false;
+    }
 
     mu_init(&g_ctx);
     g_ctx.text_width = text_width_cb;
@@ -613,11 +641,14 @@ bool init() {
 }
 
 void shutdown() {
-    if (!g_ready) return;
-    rhi_geometry_free(&g_geo);
-    rhi_texture_destroy(&g_atlas);
+    if (g_geo.vao) rhi_geometry_free(&g_geo);
+    if (g_prg.id) rhi_pipeline_destroy(&g_prg);
+    if (g_img_prg.id) rhi_pipeline_destroy(&g_img_prg);
+    if (g_atlas.id) rhi_texture_destroy(&g_atlas);
     for (size_t i = 1; i < g_images.size(); ++i) if (g_images[i].id) rhi_texture_destroy(&g_images[i]);
-    g_images.assign(1, rhi_texture_t{});
+    bool images_remain = false;
+    for (size_t i = 1; i < g_images.size(); ++i) images_remain |= g_images[i].id != 0;
+    if (!images_remain) g_images.assign(1, rhi_texture_t{});
     free(g_verts); g_verts = nullptr;
     g_skin = false;
     g_ready = false;
@@ -659,14 +690,10 @@ void feed(const platform::Input &in, int window_w, int window_h) {
 
 void begin() { if (g_ready) { g_selected = false; mu_begin(&g_ctx); } }
 
-void end_and_draw(int fb_w, int fb_h) {
-    if (!g_ready) return;
+static void end_and_draw_into(int fb_w, int fb_h, const rhi_target_t *target) {
     mu_end(&g_ctx);
-    // The UI is the last thing in a frame and owns where it goes: bind the window's backbuffer
-    // and take the whole viewport. Without this it inherits whatever the previous pass left
-    // bound - in a staged battle that is an offscreen target with its own viewport, and the
-    // panels are drawn somewhere nobody can see.
-    rhi_backbuffer(fb_w, fb_h);
+    if (target) rhi_target_resume(target);
+    else rhi_backbuffer(fb_w, fb_h);
     rhi_viewport(0, 0, fb_w, fb_h);
     g_fb_w = fb_w; g_fb_h = fb_h;
     g_clip = mu_rect(0, 0, fb_w, fb_h);
@@ -698,6 +725,18 @@ void end_and_draw(int fb_w, int fb_h) {
     rhi_scissor_off();
     g_quads_last = g_quads;
     for (int i = 0; i < 4; ++i) g_bb_last[i] = g_bb[i];
+}
+
+void end_and_draw(int fb_w, int fb_h) {
+    if (g_ready) end_and_draw_into(fb_w, fb_h, nullptr);
+}
+
+void end_and_draw_to_target(const rhi_target_t *target) {
+    if (!g_ready || !target || !target->fbo || !target->color.id || target->w <= 0 || target->h <= 0) {
+        LOG_ERROR("ui", "cannot draw UI to an invalid target or before initialization");
+        return;
+    }
+    end_and_draw_into(target->w, target->h, target);
 }
 
 }  // namespace mare::ui

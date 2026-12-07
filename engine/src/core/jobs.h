@@ -84,6 +84,10 @@ void jobs_parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, i
 // `budget_ms` has elapsed (<= 0 means no limit). Returns how many ran.
 int  jobs_main_drain(double budget_ms);
 
+// Main thread only, after external producers have stopped. Runs MAIN work and waits for
+// all queued/running jobs, including jobs submitted by those jobs, before resources are torn down.
+void jobs_wait_idle(void);
+
 // statistics for the dashboard and the metrics CSV (cumulative since jobs_init)
 typedef struct job_lane_stats_t {
     long long submitted, executed;

@@ -58,7 +58,8 @@ static inline float    rnd_range(unsigned *s, float a, float b) { return mare::c
 static inline int      rnd_int(unsigned *s, int n) { return mare::core::Rng::integer(s, n); }
 static inline int      rnd_chance(unsigned *s, float p_per_day, float dt) { return mare::core::Rng::chance(s, p_per_day, dt); }
 
-// calendar (proleptic gregorian, from 1 Jan 1620)
+// calendar (proleptic Gregorian, from 1 Jan 1450)
+#define MARE_START_YEAR (mare::core::Calendar::start_year)
 static inline void day2date(float day, int *y, int *m, int *d) { mare::core::Calendar::date(day, y, m, d); }
 static inline int  day2year(float day)  { return mare::core::Calendar::year(day); }
 static inline int  day2month(float day) { return mare::core::Calendar::month(day); }

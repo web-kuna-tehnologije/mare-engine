@@ -8,6 +8,7 @@
 #include "services.hh"
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -102,6 +103,7 @@ void WorkerPool::run_job(const Job &j) {
     busy_us_[j.lane].fetch_add((long long)(ms_since(t0) * 1000.0), std::memory_order_relaxed);
     executed_[j.lane].fetch_add(1, std::memory_order_relaxed);
     complete(j.counter);
+    outstanding_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 // WORKER before DECODE: a frame-critical parallel_for must never queue behind a texture decode.
@@ -205,7 +207,12 @@ void WorkerPool::stop() {
     // are completed all the same.
     for (;;) { Job j; if (!pop_pool(j)) break; run_job(j); }
     for (;;) { Job j; { std::lock_guard<std::mutex> lk(io_mutex_); if (!q_io_.pop(j)) break; } run_job(j); }
-    for (;;) { Job j; if (!pop_main(j)) break; complete(j.counter); }
+    for (;;) {
+        Job j;
+        if (!pop_main(j)) break;
+        complete(j.counter);
+        outstanding_.fetch_sub(1, std::memory_order_acq_rel);
+    }
     { std::lock_guard<std::mutex> lk(done_mutex_); done_cv_.notify_all(); }
 }
 
@@ -253,6 +260,7 @@ bool WorkerPool::help() {
 
 void WorkerPool::submit(job_lane_t lane, job_fn fn, void *arg, job_counter_t counter) {
     if (!fn) return;
+    outstanding_.fetch_add(1, std::memory_order_relaxed);
     if ((unsigned)lane >= JOB_LANE_COUNT) lane = JOB_LANE_WORKER;
     CounterSlot *s = slot_of(counter);
     if (s) s->pending.fetch_add(1, std::memory_order_relaxed);
@@ -339,7 +347,18 @@ int WorkerPool::drain_main(double budget_ms) {
         ++n;
         if (budget_ms > 0 && ms_since(t0) >= budget_ms) break;
     }
+
     return n;
+}
+
+void WorkerPool::wait_idle() {
+    if (!on_main_thread()) {
+        std::fprintf(stderr, "jobs: wait_idle must run on the main thread\n");
+        std::abort();
+    }
+    while (outstanding_.load(std::memory_order_acquire) != 0) {
+        if (!drain_main(2.0)) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +417,7 @@ void jobs_parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, i
     WorkerPool::instance().parallel_for(lane, fn, arg, count, grain);
 }
 int jobs_main_drain(double budget_ms) { return WorkerPool::instance().drain_main(budget_ms); }
+void jobs_wait_idle(void) { WorkerPool::instance().wait_idle(); }
 void jobs_stats(job_stats_t *out) { WorkerPool::instance().stats(out); }
 
 } // extern "C"

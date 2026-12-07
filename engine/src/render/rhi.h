@@ -77,9 +77,21 @@ void        rhi_shutdown(void);                        // before destroying the 
 void        rhi_set_native_window(void *window, void *instance);
 const char *rhi_info(void);                            // "<renderer> | <api version>" for logs
 int         rhi_check_errors(const char *where);       // logs pending backend errors, returns count
+int         rhi_gameplay_supported(void);              // backend implements the full game renderer
 
 // frame & render targets
-void rhi_frame_begin(int w, int h, float r, float g, float b);   // backbuffer: viewport + clear color/depth, depth LEQUAL
+typedef enum rhi_frame_result_t {
+    RHI_FRAME_ERROR = -1,
+    RHI_FRAME_SKIPPED = 0,
+    RHI_FRAME_READY = 1
+} rhi_frame_result_t;
+// Only issue frame rendering and call rhi_frame_end when READY is returned.
+// An erroneous nested begin leaves the already-open frame owned by its original caller.
+rhi_frame_result_t rhi_frame_begin(int w, int h, float r, float g, float b);
+// READY means the backend finished the frame; SKIPPED means native presentation
+// was deferred; ERROR means native submission, presentation, or recovery failed.
+// Platform-owned swaps (e.g. GL) happen separately and are not reported here.
+rhi_frame_result_t rhi_frame_end(void);
 rhi_target_t rhi_target_make(int w, int h, rhi_format_t color_fmt, int with_depth);  // fatal if incomplete
 rhi_target_t rhi_target_depth_make(int w, int h);                // depth-only target (shadow maps)
 void rhi_viewport(int x, int y, int w, int h);                   // sub-rect of the bound target (shadow atlas tiles)
@@ -92,9 +104,16 @@ void rhi_target_free(rhi_target_t *t);                           // for resize (
 void rhi_target_begin(const rhi_target_t *t, float r, float g, float b);  // bind + viewport + clear color/depth
 void rhi_target_resume(const rhi_target_t *t);                             // bind + viewport, keep contents (continue drawing into it)
 void rhi_backbuffer(int w, int h);                               // bind the window backbuffer, no clear
-void rhi_read_pixels(int x, int y, int w, int h, unsigned char *rgba);    // from the bound target (screenshots, smoke tests)
+// Read the bound target on OpenGL. Native backends currently report this as unsupported;
+// callers must not use desktop/window capture as a substitute for game-owned readback.
+void rhi_read_pixels(int x, int y, int w, int h, unsigned char *rgba);
+// Synchronously read an RGBA8 offscreen target into top-to-bottom RGBA rows.
+// Call outside an open frame. Returns 0 on error without modifying the output.
+int rhi_target_read_rgba8(const rhi_target_t *t, unsigned char *rgba, size_t bytes);
 void rhi_target_snapshot(const rhi_target_t *t, rhi_texture_t *dst);     // copy the bound target's colour into dst (created/resized to match): the scene behind the water
-void rhi_target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst);   // ... and its depth (never sample a target's live depth attachment while drawing into it)
+// Copy the active depth attachment before sampling it while drawing to the same target.
+// Returns 1 when accepted; frame end reports later GPU failures.
+int rhi_target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst);
 void rhi_read_depth(const rhi_target_t *t, float *depth);                 // whole depth attachment (shadow-map debugging)
 
 // pipelines & uniforms (setters require the pipeline to be bound)
@@ -168,8 +187,9 @@ void     rhi_color_write(int on);              // colour mask for depth-only pro
 // tessellation (DESIGN_VISUAL.md step 5): available on GL 4.0+ contexts; a pipeline with
 // tcs/tes draws its geometry as patches. Callers keep a non-tessellated fallback.
 int rhi_tessellation_supported(void);
-// geometry stage (GL 3.2+): a pipeline with `gs` runs it between the vertex and fragment
-// stages. MARE_GEOM=0 disables it (every user has a vertex-only fallback).
+// Geometry stage: a pipeline with `gs` runs it between the vertex and fragment stages.
+// Supported on GL 3.2+ and by experimental native game packages when the device supports it.
+// MARE_GEOM=0 disables it (every user has a vertex-only fallback).
 int rhi_geometry_shader_supported(void);
 // Vulkan-only offscreen sky comparison pass. Returns 1 when drawn and 0 when unavailable.
 int rhi_vk_sky_offscreen(const float *ubo40, int w, int h, unsigned char *rgba);

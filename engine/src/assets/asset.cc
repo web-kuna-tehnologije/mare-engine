@@ -385,6 +385,7 @@ int      asset_request_all(void) { return mare::assets::registry().request_all()
 int      asset_load(asset_t *a) { return mare::assets::registry().load(a); }
 void     asset_unload(asset_t *a) { mare::assets::registry().unload(a); }
 void     asset_unload_all(void) { mare::assets::registry().unload_all(); }
+void     asset_stop_streaming(void) { mare::assets::registry().stop_streaming(); }
 unsigned asset_generation(void) { return mare::assets::registry().generation(); }
 int      asset_loading_count(void) { return mare::assets::registry().loading_count(); }
 void     asset_pipeline_counts(int *io, int *decode, int *commit, int *upload) { mare::assets::registry().pipeline_counts(io, decode, commit, upload); }

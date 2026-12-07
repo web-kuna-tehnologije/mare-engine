@@ -30,6 +30,7 @@ struct Device {
     virtual void        shutdown() {}
     virtual const char *info() = 0;
     virtual int         check_errors(const char *where) = 0;
+    virtual int         gameplay_supported() { return 0; }
 
     // The Vulkan sky pass (docs/archive/ROADMAP.md "port a real pass to Vulkan"): render the sky
     // offscreen from a 40-float std140 UBO (mat4 inv_vp + campos, sun, sky, suncol, params,
@@ -41,7 +42,8 @@ struct Device {
     }
 
     // frame & targets
-    virtual void         frame_begin(int w, int h, float r, float g, float b) = 0;
+    virtual rhi_frame_result_t frame_begin(int w, int h, float r, float g, float b) = 0;
+    virtual rhi_frame_result_t frame_end() { return RHI_FRAME_READY; }
     virtual rhi_mem_t    memory() = 0;
     virtual rhi_target_t target_make(int w, int h, rhi_format_t color_fmt, int with_depth) = 0;
     virtual rhi_target_t target_depth_make(int w, int h) = 0;
@@ -50,12 +52,13 @@ struct Device {
     virtual void         scissor(int x, int y, int w, int h) = 0;   // 0.23.8: clip rect, bottom-left origin
     virtual void         scissor_off() = 0;
     virtual void         target_snapshot(const rhi_target_t *t, rhi_texture_t *dst) = 0;
-    virtual void         target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) = 0;
+    virtual int          target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) = 0;
     virtual void         target_free(rhi_target_t *t) = 0;
     virtual void         target_begin(const rhi_target_t *t, float r, float g, float b) = 0;
     virtual void         target_resume(const rhi_target_t *t) = 0;
     virtual void         backbuffer(int w, int h) = 0;
     virtual void         read_pixels(int x, int y, int w, int h, unsigned char *rgba) = 0;
+    virtual int          target_read_rgba8(const rhi_target_t *t, unsigned char *rgba, size_t bytes) = 0;
     virtual void         read_depth(const rhi_target_t *t, float *depth) = 0;
 
     // pipelines & uniforms

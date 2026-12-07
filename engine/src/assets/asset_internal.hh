@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <atomic>
 
 extern "C" {
 #include "asset.h"
@@ -49,8 +50,10 @@ typedef struct texpass_t { texbake_t *tex; } texpass_t;
 
 typedef struct asset_upload_arg_t { asset_t *a; int lod; } asset_upload_arg_t;
 
+namespace mare::assets { class AssetRegistry; }
 
 typedef struct asset_job_t {
+    mare::assets::AssetRegistry *owner;
     asset_t *a;                           // the registry entry, touched only by the commit stage
     asset_t  tmp;                         // private copy the build works on
     char     path[ASSET_MAX_LODS][ASSET_PATH * 2];
@@ -83,6 +86,8 @@ public:
     int      loading_count(void);
     void     pipeline_counts(int *io, int *decode, int *commit, int *upload);
     void     set_upload_hook(void (*hook)(asset_t *a, int lod));
+    void     stop_streaming();
+    bool     streaming_stopped() const { return stopping.load(std::memory_order_acquire); }
     void     upload_lod(asset_t *a, int lod);
     void     lod0_trim(double idle_s);
     size_t   lod0_trimmed_bytes(void);
@@ -105,6 +110,7 @@ private:
     char asset_root_path[ASSET_PATH] = {};
     unsigned asset_gen = 0;   // (not "generation": v3 has a global of that name in the unity build)
     void (*upload_hook)(asset_t *a, int lod) = nullptr;
+    std::atomic<bool> stopping{false};
     size_t lod_trimmed_bytes = 0;
 
     static int asset_str_icontains(const char *hay, const char *needle);

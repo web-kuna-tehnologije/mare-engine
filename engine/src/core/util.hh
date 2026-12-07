@@ -63,12 +63,13 @@ public:
     static inline int      chance(unsigned *s, float p_per_day, float dt) { return unit(s) < p_per_day * dt; }
 };
 
-// Proleptic Gregorian calendar counting from 1 January 1620.
+// Proleptic Gregorian calendar counting from the campaign epoch.
 class Calendar {
 public:
+    static constexpr int start_year = 1450;
     static inline void date(float day, int *y, int *m, int *d) {
         static const int mdays[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
-        int year = 1620, di = (int)day; if (di < 0) di = 0;
+        int year = start_year, di = (int)day; if (di < 0) di = 0;
         for (;;) { int leap = (year%4==0 && (year%100!=0 || year%400==0)); int yl = 365 + leap; if (di < yl) break; di -= yl; year++; }
         int leap = (year%4==0 && (year%100!=0 || year%400==0));
         int mon = 0; for (;;) { int ml = mdays[mon] + (mon==1 && leap); if (di < ml) break; di -= ml; mon++; }

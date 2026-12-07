@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <atomic>
 
 extern "C" {
 #include "textures.h"
@@ -59,7 +60,7 @@ public:
     // budget keeps evicted textures re-streaming, so there nearly always is one) frees its
     // buffers and never reaches GL: before this, a run with MARE_TEX_BUDGET_MB set ended in an
     // access violation at exit, every time, since 0.23.5.
-    volatile int closing_ = 0;
+    std::atomic<bool> closing_{false};
 private:
 
     static void tex_stage_upload(void *p);      // MAIN
@@ -258,9 +259,7 @@ const rhi_texture_t *Textures::get(int handle) {
 }
 void texture_cache_close(void) {
     Textures &c = textures();
-    if (c.closing_) return;
-    c.closing_ = 1;
-    for (int n = 0; n < 1000 && jobs_help(); ++n) {}       // let what is queued run its (now GL-free) course
+    c.closing_.store(true, std::memory_order_release);
 }
 void Textures::frame_begin() { ++frame_; budget_warned = 0; }
 size_t Textures::vram() const { return vram_bytes_; }

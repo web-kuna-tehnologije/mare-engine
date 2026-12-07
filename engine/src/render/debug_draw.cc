@@ -2,6 +2,7 @@
 #include "debug_draw.hh"
 
 extern "C" {
+#include "core/diag.h"
 #include "rhi.h"
 }
 
@@ -40,6 +41,10 @@ void segment(vec3 a, vec3 b, const dd_opts &o) {
 
 bool ensure() {
     if (g_ready) return true;
+    if (g_prg.id || g_geo.vao) {
+        LOG_ERROR("gpu", "debug draw resources were retained after a failed cleanup");
+        return false;
+    }
     static const rhi_attr_t attrs[] = { { "a_pos", 0, 3, 0, 0 }, { "a_col", 0, 4, 12, 0 } };
     static const rhi_layout_t layout = { attrs, 2, { (int)sizeof(Vtx), 0 } };
     static const char *unis[] = { "u_vp", nullptr };
@@ -47,8 +52,17 @@ bool ensure() {
     pd.vs = DD_VS; pd.fs = DD_FS; pd.layout = &layout; pd.uniforms = unis;
     pd.depth_test = 1; pd.depth_write = 0; pd.blend = RHI_BLEND_ALPHA; pd.lines = 1;
     g_prg = rhi_pipeline_make(&pd);
+    if (!g_prg.id) {
+        LOG_ERROR("gpu", "debug draw pipeline creation failed");
+        return false;
+    }
     Vtx seed[2] = {};
     g_geo = rhi_geometry_make(&layout, seed, 2, nullptr, 0);
+    if (!g_geo.vao) {
+        LOG_ERROR("gpu", "debug draw geometry creation failed");
+        rhi_pipeline_destroy(&g_prg);
+        return false;
+    }
     g_ready = true;
     return true;
 }
@@ -115,14 +129,20 @@ void dd_aabb(vec3 lo, vec3 hi, const dd_opts &o) {
 
 void dd_flush(const mat44 &vp) {
     if (g_depth.empty() && g_top.empty()) return;
-    ensure();
+    if (!ensure()) {
+        LOG_ERROR("gpu", "discarding debug draw batches because initialization failed");
+        g_depth.clear(); g_top.clear();
+        return;
+    }
     draw_batch(g_depth, vp, true);
     draw_batch(g_top, vp, false);
 }
 
 void dd_shutdown() {
-    if (!g_ready) return;
-    rhi_geometry_free(&g_geo);
+    if (g_geo.vao) rhi_geometry_free(&g_geo);
+    if (g_prg.id) rhi_pipeline_destroy(&g_prg);
+    if (g_geo.vao || g_prg.id)
+        LOG_ERROR("gpu", "debug draw resources could not be released");
     g_ready = false;
     g_depth.clear(); g_top.clear();
 }

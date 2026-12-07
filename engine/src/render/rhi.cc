@@ -106,7 +106,9 @@ void rhi_shutdown(void) { active().shutdown(); }
 void rhi_set_native_window(void *window, void *instance) { active().set_native_window(window, instance); }
 const char *rhi_info(void) { return active().info(); }
 int rhi_check_errors(const char *where) { return active().check_errors(where); }
-void rhi_frame_begin(int w, int h, float r, float g, float b) { active().frame_begin(w, h, r, g, b); }
+int rhi_gameplay_supported(void) { return active().gameplay_supported(); }
+rhi_frame_result_t rhi_frame_begin(int w, int h, float r, float g, float b) { return active().frame_begin(w, h, r, g, b); }
+rhi_frame_result_t rhi_frame_end(void) { return active().frame_end(); }
 rhi_mem_t rhi_memory(void) { return active().memory(); }
 rhi_target_t rhi_target_make(int w, int h, rhi_format_t color_fmt, int with_depth) { return active().target_make(w, h, color_fmt, with_depth); }
 rhi_target_t rhi_target_depth_make(int w, int h) { return active().target_depth_make(w, h); }
@@ -115,12 +117,13 @@ void rhi_viewport(int x, int y, int w, int h) { active().viewport(x, y, w, h); }
 void rhi_scissor(int x, int y, int w, int h) { active().scissor(x, y, w, h); }
 void rhi_scissor_off(void) { active().scissor_off(); }
 void rhi_target_snapshot(const rhi_target_t *t, rhi_texture_t *dst) { active().target_snapshot(t, dst); }
-void rhi_target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) { active().target_snapshot_depth(t, dst); }
+int rhi_target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) { return active().target_snapshot_depth(t, dst); }
 void rhi_target_free(rhi_target_t *t) { active().target_free(t); }
 void rhi_target_begin(const rhi_target_t *t, float r, float g, float b) { active().target_begin(t, r, g, b); }
 void rhi_target_resume(const rhi_target_t *t) { active().target_resume(t); }
 void rhi_backbuffer(int w, int h) { active().backbuffer(w, h); }
 void rhi_read_pixels(int x, int y, int w, int h, unsigned char *rgba) { active().read_pixels(x, y, w, h, rgba); }
+int rhi_target_read_rgba8(const rhi_target_t *t, unsigned char *rgba, size_t bytes) { return active().target_read_rgba8(t, rgba, bytes); }
 void rhi_read_depth(const rhi_target_t *t, float *depth) { active().read_depth(t, depth); }
 int rhi_tessellation_supported(void) { return active().tessellation_supported(); }
 int rhi_geometry_shader_supported(void) { return active().geometry_shader_supported(); }

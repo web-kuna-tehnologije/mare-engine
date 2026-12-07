@@ -24,7 +24,14 @@ vec3 srgb_to_linear(vec3 c) {
 }
 
 // common/clouds.glsl, with u_cloud = u.cloud
-float cl_hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Match terrain_material_hash.hh for CPU/GPU parcel alignment.
+float mare_hash(vec2 p) {
+  uvec2 q = uvec2(ivec2(floor(p * 16.0)));
+  uint h = q.x * 374761393u + q.y * 668265263u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return float((h ^ (h >> 16u)) & 0xFFFFFFu) / 16777216.0;
+}
+float cl_hash(vec2 p) { return mare_hash(p); }
 vec2 cl_grad(vec2 i) { float a = cl_hash(i) * 6.2831853; return vec2(cos(a), sin(a)); }
 float cl_noise(vec2 p) {
   vec2 i = floor(p), f = fract(p);

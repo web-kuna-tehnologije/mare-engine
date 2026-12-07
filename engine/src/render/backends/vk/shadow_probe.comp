@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2DShadow shadow_map;
+layout(set = 0, binding = 1, std430) buffer Results { float values[]; } results;
+void main() {
+    results.values[0] = textureLod(shadow_map, vec3(0.5, 0.5, 0.10), 0.0);
+    results.values[1] = textureLod(shadow_map, vec3(0.5, 0.5, 0.50), 0.0);
+    results.values[2] = textureLod(shadow_map, vec3(0.5, 0.5, 0.90), 0.0);
+    results.values[3] = textureLod(shadow_map, vec3(0.25, 0.25, 0.25), 0.0);
+    results.values[4] = textureLod(shadow_map, vec3(0.25, 0.25, 0.2501), 0.0);
+}

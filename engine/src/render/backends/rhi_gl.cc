@@ -19,6 +19,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <limits>
+#include <unordered_map>
+#include <vector>
 
 #include "render/rhi_device.hh"
 #include "rhi_backends.h"
@@ -67,11 +70,13 @@ struct gpu_scope_t { const char *name; unsigned q[RHI_GPU_LAG]; int issued[RHI_G
 class GlDevice : public rhi::Device {
 public:
     const char *backend_name() override { return "gl"; }
+    int gameplay_supported() override { return 1; }
     // --- the whole former file-scope state, same names so the bodies read unchanged
     float rhi_aniso_max = 0, rhi_aniso = 0;    // driver maximum, and what we ask for
     // Mipmapped textures made so far, so the dashboard knob can re-apply the level to textures
     // that already exist (the parameter is per texture object, set at creation).
     unsigned rhi_aniso_tex[RHI_ANISO_TRACK] = {}; int rhi_aniso_ntex = 0;
+    std::unordered_map<unsigned, size_t> rhi_mip_extra_bytes;
     rhi_mem_t rhi_mem = {};
     unsigned rhi_bound_vao = 0;      // avoid redundant binds in per-chunk loops
     int rhi_bound_patches = 0;       // the bound pipeline tessellates: draw issues GL_PATCHES
@@ -80,6 +85,7 @@ public:
     gpu_scope_t gpu_scopes[RHI_GPU_SCOPES] = {};
     int gpu_nscopes = 0, gpu_frame = 0, gpu_open = -1, gpu_supported = -1;
     int occq_target = 0;
+    bool frame_open = false;
 
     float anisotropy() { return rhi_aniso; }
     float anisotropy_max() { return rhi_aniso_max; }
@@ -94,6 +100,7 @@ public:
 }
 
 void init() {
+    frame_open = false;
     // context is created by v3's app_create; query what the driver offers
     while (glGetError()) {}
     GLfloat m = 0; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &m);
@@ -114,12 +121,27 @@ int check_errors(const char *where) {
     return n;
 }
 
-void frame_begin(int w, int h, float r, float g, float b) {
+rhi_frame_result_t frame_begin(int w, int h, float r, float g, float b) override {
+    if (frame_open) {
+        LOG_ERROR("rhi", "GL: frame_begin called before frame_end");
+        return RHI_FRAME_ERROR;
+    }
+    if (w <= 0 || h <= 0) return RHI_FRAME_SKIPPED;
+    frame_open = true;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);
     glDepthMask(GL_TRUE);   // a pipeline with depth_write 0 may be the last bound: clear needs the mask on
     glClearColor(r, g, b, 1); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDisable(GL_CULL_FACE);
+    return RHI_FRAME_READY;
+}
+rhi_frame_result_t frame_end() override {
+    if (!frame_open) {
+        LOG_ERROR("rhi", "GL: frame_end called without an open frame");
+        return RHI_FRAME_ERROR;
+    }
+    frame_open = false;
+    return RHI_FRAME_READY;
 }
 
 // ---------------------------------------------------------------------------
@@ -193,7 +215,8 @@ void viewport(int x, int y, int w, int h) { glViewport(x, y, w, h); }
 void scissor(int x, int y, int w, int h) { glEnable(GL_SCISSOR_TEST); glScissor(x, y, w, h); }
 void scissor_off() { glDisable(GL_SCISSOR_TEST); }
 void target_snapshot(const rhi_target_t *t, rhi_texture_t *dst) {
-    if (dst->id && (dst->w != t->w || dst->h != t->h)) { glDeleteTextures(1, &dst->id); rhi_mem.textures -= (size_t)dst->w * dst->h * format_bpp(dst->fmt); rhi_mem.ntextures--; dst->id = 0; }
+    if (dst->id && (dst->w != t->w || dst->h != t->h || dst->fmt != t->color.fmt ||
+                    rhi_mip_extra_bytes.find(dst->id) != rhi_mip_extra_bytes.end())) texture_destroy(dst);
     if (!dst->id) *dst = texture_make(t->w, t->h, t->color.fmt, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, 0);
     glActiveTexture(GL_TEXTURE0 + 7); glBindTexture(GL_TEXTURE_2D, dst->id);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, t->w, t->h);
@@ -202,12 +225,28 @@ void target_snapshot(const rhi_target_t *t, rhi_texture_t *dst) {
 // attachment it was writing into - a feedback loop that handed it its own freshly written
 // depth from the patches drawn before, so the refraction thickness read as zero in tiles and
 // along patch borders and the staged battle's sea was ruled into sky-coloured blocks.
-void target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) {
-    if (!t->depth.id) return;
-    if (dst->id && (dst->w != t->w || dst->h != t->h)) { glDeleteTextures(1, &dst->id); rhi_mem.textures -= (size_t)dst->w * dst->h * format_bpp(dst->fmt); rhi_mem.ntextures--; dst->id = 0; }
+int target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) override {
+    if (!t || !dst || !t->fbo || !t->depth.id ||
+        (dst->id && (dst->id == t->color.id || dst->id == t->depth.id))) {
+        LOG_ERROR("rhi", "GL depth snapshot requires a target, depth attachment and separate destination");
+        return 0;
+    }
+    GLint read_target = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_target);
+    if ((GLuint)read_target != t->fbo) {
+        LOG_ERROR("rhi", "GL depth snapshot requires the active read target");
+        return 0;
+    }
+    if (dst->id && (dst->w != t->w || dst->h != t->h || dst->fmt != RHI_FMT_DEPTH24 ||
+                    rhi_mip_extra_bytes.find(dst->id) != rhi_mip_extra_bytes.end())) texture_destroy(dst);
     if (!dst->id) *dst = texture_make(t->w, t->h, RHI_FMT_DEPTH24, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, 0);
+    if (!dst->id) {
+        LOG_ERROR("rhi", "GL depth snapshot destination creation failed");
+        return 0;
+    }
     glActiveTexture(GL_TEXTURE0 + 7); glBindTexture(GL_TEXTURE_2D, dst->id);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, t->w, t->h);
+    return check_errors("depth snapshot") == 0;
 }
 
 void target_free(rhi_target_t *t) {
@@ -235,6 +274,66 @@ void backbuffer(int w, int h) {
 }
 void read_pixels(int x, int y, int w, int h, unsigned char *rgba) {
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+int target_read_rgba8(const rhi_target_t *t, unsigned char *rgba, size_t bytes) override {
+    if (frame_open || !t || !t->fbo || !t->color.id || t->color.fmt != RHI_FMT_RGBA8 ||
+        t->w <= 0 || t->h <= 0 || !rgba ||
+        (size_t)t->w > std::numeric_limits<size_t>::max() / 4 / (size_t)t->h ||
+        bytes < (size_t)t->w * (size_t)t->h * 4 || !glIsFramebuffer(t->fbo) ||
+        !glIsTexture(t->color.id)) {
+        LOG_ERROR("rhi", "GL: invalid RGBA8 target readback");
+        return 0;
+    }
+    if (check_errors("before RGBA8 target readback")) return 0;
+    GLint old_read = 0, old_texture = 0, pack_buffer = 0, alignment = 0, row_length = 0, skip_rows = 0, skip_pixels = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &old_texture);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+    GLint old_buffer = 0, attachment_type = 0, attachment = 0, width = 0, height = 0, internal_format = 0;
+    glGetIntegerv(GL_READ_BUFFER, &old_buffer);
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachment_type);
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachment);
+    glBindTexture(GL_TEXTURE_2D, t->color.id);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &internal_format);
+    const bool valid = attachment_type == GL_TEXTURE && (unsigned)attachment == t->color.id &&
+                       width == t->w && height == t->h && internal_format == GL_RGBA8 &&
+                       glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    std::vector<unsigned char> pixels;
+    if (valid) {
+        pixels.resize((size_t)t->w * (size_t)t->h * 4);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+        glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+    glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)old_texture);
+    glReadBuffer((GLenum)old_buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)old_read);
+    if (check_errors("RGBA8 target readback") || !valid) {
+        LOG_ERROR("rhi", "GL: RGBA8 target attachment does not match the requested target or readback failed");
+        return 0;
+    }
+    const size_t row = (size_t)t->w * 4;
+    for (int y = 0; y < t->h; ++y)
+        std::memcpy(rgba + (size_t)y * row, pixels.data() + (size_t)(t->h - 1 - y) * row, row);
+    return 1;
 }
 void read_depth(const rhi_target_t *t, float *depth) {
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
@@ -442,7 +541,15 @@ rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wr);
     if (filter == RHI_FILTER_MIPMAP) {
-        glGenerateMipmap(GL_TEXTURE_2D); rhi_mem.textures += (size_t)w * h * format_bpp(fmt) / 3;
+        glGenerateMipmap(GL_TEXTURE_2D);
+        size_t extra = 0;
+        for (int mw = w, mh = h; mw > 1 || mh > 1;) {
+            mw = mw > 1 ? mw / 2 : 1;
+            mh = mh > 1 ? mh / 2 : 1;
+            extra += (size_t)mw * mh * format_bpp(fmt);
+        }
+        rhi_mip_extra_bytes[t.id] = extra;
+        rhi_mem.textures += extra;
         // only mipmapped textures benefit: anisotropy is about which mip a grazing pixel takes
         if (rhi_aniso_max > 1.f) {
             glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, rhi_aniso);
@@ -456,12 +563,14 @@ void texture_update(rhi_texture_t *t, const void *data) {
     GLint internal; GLenum format, type; gl_format(t->fmt, &internal, &format, &type);
     glBindTexture(GL_TEXTURE_2D, t->id);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, format, type, data);
+    if (rhi_mip_extra_bytes.find(t->id) != rhi_mip_extra_bytes.end()) glGenerateMipmap(GL_TEXTURE_2D);
 }
 void texture_update_rect(rhi_texture_t *t, int x, int y, int w, int h, const void *data) {
     TextureBindingScope binding;
     GLint internal; GLenum format, type; gl_format(t->fmt, &internal, &format, &type);
     glBindTexture(GL_TEXTURE_2D, t->id);
     glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, format, type, data);
+    if (rhi_mip_extra_bytes.find(t->id) != rhi_mip_extra_bytes.end()) glGenerateMipmap(GL_TEXTURE_2D);
 }
 // 0.23.5 (todo 447): the texture cache evicts with this. The accounting texture_make added is
 // given back, the name is deleted and the handle cleared, so a stale copy cannot bind a name
@@ -469,6 +578,17 @@ void texture_update_rect(rhi_texture_t *t, int x, int y, int w, int h, const voi
 void texture_destroy(rhi_texture_t *t) {
     if (!t || !t->id) return;
     rhi_mem.textures -= (size_t)t->w * t->h * format_bpp(t->fmt);
+    auto mip = rhi_mip_extra_bytes.find(t->id);
+    if (mip != rhi_mip_extra_bytes.end()) {
+        rhi_mem.textures -= mip->second;
+        rhi_mip_extra_bytes.erase(mip);
+    }
+    for (int i = 0; i < rhi_aniso_ntex; ++i) {
+        if (rhi_aniso_tex[i] == t->id) {
+            rhi_aniso_tex[i] = rhi_aniso_tex[--rhi_aniso_ntex];
+            break;
+        }
+    }
     if (rhi_mem.ntextures > 0) rhi_mem.ntextures--;
     glDeleteTextures(1, &t->id);
     *t = rhi_texture_t{};

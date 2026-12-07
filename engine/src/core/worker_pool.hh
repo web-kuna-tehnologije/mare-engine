@@ -8,7 +8,8 @@
 //
 // Rules worth knowing (unchanged from the C days):
 //   * Waiting helps: wait() and parallel_for() run queued jobs on the calling thread.
-//   * Submitting never allocates: a full lane runs the job on the calling thread.
+//   * Submitting never allocates: a full worker/IO lane runs inline; a full MAIN lane waits
+//     for its owner to drain it (or runs inline when submitted by that owner).
 //   * Job arguments are owned by the caller and must outlive the job.
 //   * parallel_for chunk boundaries depend only on (count, grain), never on the worker count,
 //     which is what keeps reductions - and the simulation - bit-deterministic.
@@ -62,6 +63,7 @@ public:
 
     bool help();                                     // run one queued job if any (false = slept)
     int  drain_main(double budget_ms);               // main thread only: run MAIN-lane jobs
+    void wait_idle();                                // main thread, with external producers stopped
     void stats(job_stats_t *out) const;
     bool on_main_thread() const { return std::this_thread::get_id() == main_thread_; }
 
@@ -132,6 +134,7 @@ private:
     int          nworkers_ = 0, nio_ = 0;
     std::atomic<bool> threaded_{false};              // false before start, after stop, in sync mode
     std::atomic<bool> quit_{false};
+    std::atomic<long long> outstanding_{0};
     std::thread::id   main_thread_;
 
     int              slots_ = 2;

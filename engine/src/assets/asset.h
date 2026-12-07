@@ -166,6 +166,7 @@ int      asset_request_all(void);                          // request every regi
 int      asset_load(asset_t *a);                           // blocking: request + wait. 1 ok; 0 with a->error (idempotent). Main thread only.
 void     asset_unload(asset_t *a);                         // frees CPU data, back to ASSET_UNLOADED (waits for a load in flight)
 void     asset_unload_all(void);
+void     asset_stop_streaming(void);                       // stop new loads/uploads; cancel pending work before jobs_wait_idle
 unsigned asset_generation(void);                           // bumps whenever an asset finishes loading: caches keyed on asset availability (towns) include it in their signature
 int      asset_loading_count(void);                        // assets in flight right now (dashboard)
 void     asset_pipeline_counts(int *io, int *decode, int *commit, int *upload);   // in flight per stage, plus LOADED assets with LODs still waiting for the GPU (dashboard)
