@@ -78,6 +78,7 @@ public:
     // that already exist (the parameter is per texture object, set at creation).
     unsigned rhi_aniso_tex[RHI_ANISO_TRACK] = {}; int rhi_aniso_ntex = 0;
     std::unordered_map<unsigned, size_t> rhi_mip_extra_bytes;
+    std::unordered_map<unsigned, size_t> geometry_vertex_bytes;
     rhi_mem_t rhi_mem = {};
     unsigned rhi_bound_vao = 0;      // avoid redundant binds in per-chunk loops
     int rhi_bound_patches = 0;       // the bound pipeline tessellates: draw issues GL_PATCHES
@@ -761,6 +762,7 @@ rhi_geometry_t geometry_make(const rhi_layout_t *layout, const void *verts, int 
         return {};
     }
     g.vstride = layout->stride[0];
+    geometry_vertex_bytes.emplace(g.vbo, (size_t)nverts * g.vstride);
     rhi_mem.buffers += (size_t)nverts * g.vstride;
     ++rhi_mem.nbuffers;
     if (g.ebo) { rhi_mem.buffers += (size_t)nindices * sizeof(unsigned); ++rhi_mem.nbuffers; }
@@ -773,7 +775,18 @@ rhi_geometry_t geometry_make(const rhi_layout_t *layout, const void *verts, int 
 void geometry_free(rhi_geometry_t *g) {
     if (!g || !g->vao) return;
     if (rhi_bound_vao == g->vao) { glBindVertexArray(0); rhi_bound_vao = 0; }
-    if (g->vbo) { glDeleteBuffers(1, &g->vbo); rhi_mem.buffers -= (size_t)g->nverts * g->vstride; rhi_mem.nbuffers--; }
+    if (g->vbo) {
+        const auto allocation = geometry_vertex_bytes.find(g->vbo);
+        if (allocation == geometry_vertex_bytes.end()) {
+            LOG_ERROR("rhi", "GL: geometry vertex allocation not tracked for buffer %u", g->vbo);
+            if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+            return;
+        }
+        glDeleteBuffers(1, &g->vbo);
+        rhi_mem.buffers -= allocation->second;
+        geometry_vertex_bytes.erase(allocation);
+        rhi_mem.nbuffers--;
+    }
     if (g->ebo) { glDeleteBuffers(1, &g->ebo); rhi_mem.buffers -= (size_t)g->nindices * sizeof(unsigned); rhi_mem.nbuffers--; }
     if (g->ibo) { glDeleteBuffers(1, &g->ibo); rhi_mem.buffers -= (size_t)g->inst_capacity * g->inst_stride; rhi_mem.nbuffers--; }
     glDeleteVertexArrays(1, &g->vao);
@@ -783,15 +796,24 @@ void geometry_free(rhi_geometry_t *g) {
 // Dynamic vertices (a simulated flag rebuilt every frame): orphan the buffer, refill it, and
 // grow it when the vertex count outruns the allocation. Accounting stays truthful.
 void geometry_update(rhi_geometry_t *g, const void *verts, int nverts) {
-    if (!g || !g->vbo || nverts <= 0) return;
+    texture_collect_errors("before geometry update");
+    const auto allocation = g ? geometry_vertex_bytes.find(g->vbo) : geometry_vertex_bytes.end();
+    if (allocation == geometry_vertex_bytes.end() || !verts || nverts <= 0 || g->vstride <= 0 ||
+        (size_t)nverts > (size_t)std::numeric_limits<GLsizeiptr>::max() / (size_t)g->vstride) {
+        LOG_ERROR("rhi", "GL: invalid geometry update");
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return;
+    }
+    const size_t requested = (size_t)nverts * g->vstride;
+    const size_t capacity = std::max(allocation->second, requested);
     glBindBuffer(GL_ARRAY_BUFFER, g->vbo);
-    if (nverts > g->nverts) {
-        rhi_mem.buffers -= (size_t)g->nverts * g->vstride;
-        glBufferData(GL_ARRAY_BUFFER, (size_t)nverts * g->vstride, verts, GL_STREAM_DRAW);
-        rhi_mem.buffers += (size_t)nverts * g->vstride;
-    } else {
-        glBufferData(GL_ARRAY_BUFFER, (size_t)g->nverts * g->vstride, 0, GL_STREAM_DRAW);   // orphan: no stall on the frame in flight
-        glBufferSubData(GL_ARRAY_BUFFER, 0, (size_t)nverts * g->vstride, verts);
+    glBufferData(GL_ARRAY_BUFFER, capacity, requested == capacity ? verts : nullptr, GL_STREAM_DRAW);
+    if (texture_collect_errors("geometry update allocation")) return;
+    rhi_mem.buffers += capacity - allocation->second;
+    allocation->second = capacity;
+    if (requested < capacity) {
+        glBufferSubData(GL_ARRAY_BUFFER, 0, requested, verts);
+        if (texture_collect_errors("geometry update upload")) return;
     }
     g->nverts = nverts;
     rhi_stats.upload_bytes += (size_t)nverts * g->vstride;
