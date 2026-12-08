@@ -279,7 +279,8 @@ public:
         return 1;
     }
     int test_arm_texture_allocation_failure(int stage) {
-        if (!native_ready_ || stage < 1 || stage > 2 || inject_texture_allocation_failure_) return 0;
+        if (!native_ready_ || stage < 1 || stage > 3 || (stage == 3 && !frame_open_) ||
+            inject_texture_allocation_failure_) return 0;
         inject_texture_allocation_failure_ = stage;
         return 1;
     }
@@ -1572,6 +1573,15 @@ rhi_texture_t VulkanDevice::make_texture(int w, int h, rhi_format_t format, rhi_
         free_texture(texture);
         return {};
     }
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+    if (inject_texture_allocation_failure_ == 3) {
+        inject_texture_allocation_failure_ = 0;
+        LOG_ERROR("rhi", "vulkan: injected texture allocation failure after upload commands");
+        if (frame_open_) retired_textures_.push_back(texture);
+        else free_texture(texture);
+        return {};
+    }
+#endif
     texture.bytes = texture_bytes;
     texture.target = target;
     texture.framebuffer_origin = target;
