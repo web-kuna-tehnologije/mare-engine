@@ -45,6 +45,8 @@ int dx12_shadow_sampler_probe();      // 1 passed, 0 failed, -1 unavailable
 int dx12_geometry_probe();
 int vulkan_geometry_allocation_failure_probe();
 int dx12_geometry_allocation_failure_probe();
+int vulkan_dynamic_geometry_reuse_probe(bool free_in_frame);
+int dx12_dynamic_geometry_reuse_probe(bool free_in_frame);
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
 int vulkan_test_arm_geometry_allocation_failure(int countdown);
 int dx12_test_arm_geometry_allocation_failure(int countdown);

@@ -2,6 +2,8 @@
 #define MARE_NATIVE_GEOMETRY_FAILURE_PROBE_HH
 
 #include "render/rhi_device.hh"
+#include <cstdio>
+#include <cstring>
 
 namespace mare::engine::rhi {
 inline int geometry_allocation_failure_probe(Device &device, int &countdown) {
@@ -80,6 +82,91 @@ inline int geometry_allocation_failure_probe(Device &device, int &countdown) {
     const rhi_mem_t after = device.memory();
     return passed && !geometry.vao && after.buffers == baseline.buffers &&
            after.nbuffers == baseline.nbuffers && !device.check_errors("geometry allocation cleanup");
+}
+
+template<class Inspect>
+int dynamic_geometry_reuse_probe(Device &device, const unsigned long long &allocations,
+                                 int &countdown, bool free_in_frame, Inspect inspect) {
+    const rhi_attr_t attrs[] = {{"position", 0, 2, 0, 0}, {"instance", 1, 2, 0, 1}};
+    const rhi_layout_t layout = {attrs, 2, {2 * sizeof(float), 2 * sizeof(float)}};
+    float vertices[6] = {}, instances[8] = {};
+    const rhi_mem_t baseline = device.memory();
+    rhi_geometry_t geometry = device.geometry_make(&layout, vertices, 3, nullptr, 0);
+    if (!geometry.vao || device.check_errors("dynamic geometry reuse setup")) return 0;
+    unsigned long long warmed_allocations = 0;
+    rhi_mem_t warmed_memory = {};
+    bool passed = true;
+    for (int frame = 0; frame < 96 && passed; ++frame) {
+        if (device.frame_begin(640, 360, 0, 0, 0) != RHI_FRAME_READY) { passed = false; break; }
+        device.frame_stats_reset();
+        if (frame == 16) {
+            const auto mapped = inspect(geometry);
+            const rhi_mem_t before = device.memory();
+            const auto before_allocations = allocations;
+            for (int instances_update = 0; instances_update < 2; ++instances_update) {
+                countdown = 1;
+                if (instances_update) device.geometry_instances(&geometry, instances, 4);
+                else device.geometry_update(&geometry, vertices, 3);
+                const bool injected = countdown == 0;
+                countdown = 0;
+                const auto after_mapped = inspect(geometry);
+                const rhi_mem_t after = device.memory();
+                if (!injected || device.check_errors("expected warm-cache update allocation failure") != 1 ||
+                    allocations != before_allocations || after.buffers != before.buffers ||
+                    after.nbuffers != before.nbuffers || device.frame_stats().upload_bytes ||
+                    mapped != after_mapped || std::memcmp(mapped.first, vertices, sizeof vertices) ||
+                    std::memcmp(mapped.second, instances, sizeof instances)) passed = false;
+            }
+        }
+        const void *previous_vertices = nullptr, *previous_instances = nullptr;
+        float saved_vertices[6] = {}, saved_instances[8] = {};
+        for (int update = 0; update < 2; ++update) {
+            for (int i = 0; i < 6; ++i) vertices[i] = float(frame * 100 + update * 10 + i);
+            for (int i = 0; i < 8; ++i) instances[i] = -float(frame * 100 + update * 10 + i);
+            device.geometry_update(&geometry, vertices, 3);
+            device.geometry_instances(&geometry, instances, 4);
+            const auto mapped = inspect(geometry);
+            if (!mapped.first || !mapped.second ||
+                std::memcmp(mapped.first, vertices, sizeof vertices) ||
+                std::memcmp(mapped.second, instances, sizeof instances) ||
+                (previous_vertices &&
+                 (mapped.first == previous_vertices || mapped.second == previous_instances ||
+                  std::memcmp(previous_vertices, saved_vertices, sizeof saved_vertices) ||
+                  std::memcmp(previous_instances, saved_instances, sizeof saved_instances)))) {
+                passed = false;
+                break;
+            }
+            previous_vertices = mapped.first;
+            previous_instances = mapped.second;
+            std::memcpy(saved_vertices, vertices, sizeof vertices);
+            std::memcpy(saved_instances, instances, sizeof instances);
+        }
+        if (device.frame_stats().upload_bytes != 2 * (sizeof vertices + sizeof instances) ||
+            device.check_errors("dynamic geometry reuse uploads")) passed = false;
+        if (passed && frame == 95 && free_in_frame) device.geometry_free(&geometry);
+        if (device.frame_end() != RHI_FRAME_READY) passed = false;
+        if (frame == 15) {
+            warmed_allocations = allocations;
+            warmed_memory = device.memory();
+        } else if (frame > 15 && !(frame == 95 && free_in_frame)) {
+            const rhi_mem_t memory = device.memory();
+            if (allocations != warmed_allocations || memory.buffers != warmed_memory.buffers ||
+                memory.nbuffers != warmed_memory.nbuffers) passed = false;
+        }
+    }
+    device.geometry_free(&geometry);
+    for (int frame = 0; frame < 3 && passed; ++frame) {
+        if (device.frame_begin(640, 360, 0, 0, 0) != RHI_FRAME_READY) { passed = false; break; }
+        if (device.frame_end() != RHI_FRAME_READY) passed = false;
+    }
+    const rhi_mem_t after = device.memory();
+    passed = passed && !geometry.vao && after.buffers == baseline.buffers &&
+             after.nbuffers == baseline.nbuffers && !device.check_errors("dynamic geometry reuse cleanup");
+    if (passed)
+        std::printf("dynamic geometry reuse: 96 frames, 384 updates, no allocations after frame 16, "
+                    "warm-cache failure retention, in-frame payload isolation and %s cleanup passed\n",
+                    free_in_frame ? "in-frame free" : "idle free");
+    return passed ? 1 : 0;
 }
 }
 #endif

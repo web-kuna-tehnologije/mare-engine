@@ -6,6 +6,7 @@
 #include "anisotropy.hh"
 #include "native_geometry_layout.hh"
 #include "native_geometry_failure_probe.hh"
+#include "native_geometry_reuse.hh"
 #include "native_shader_package.hh"
 #include "texture_pixels.hh"
 
@@ -18,6 +19,7 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+#include <utility>
 
 extern "C" {
 #include "core/diag.h"
@@ -136,6 +138,7 @@ public:
             free_geometry_buffer(entry.second.instances);
         }
         geometries_.clear();
+        reusable_geometry_.clear([this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
         for (auto &entry : native_pipelines_) free_native_pipeline(entry.second);
         native_pipelines_.clear();
@@ -573,6 +576,7 @@ public:
     }
     unsigned mip_pipeline_count() const { return (unsigned)mip_pipelines_.size(); }
     int geometry_allocation_failure_probe();
+    int dynamic_geometry_reuse_probe(bool free_in_frame);
     int texture_device_removed_probe();
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int test_arm_geometry_allocation_failure(int countdown) {
@@ -660,6 +664,7 @@ private:
         ID3D12Resource *resource = nullptr;
         void *mapped = nullptr;
         size_t bytes = 0;
+        unsigned recycle_owner = 0;
     };
     struct Geometry {
         GeometryBuffer vertices, indices, instances;
@@ -748,6 +753,8 @@ private:
     std::unordered_map<unsigned, Geometry> geometries_;
     unsigned next_geometry_ = 1;
     rhi_mem_t geometry_memory_ = {};
+    NativeGeometryReuse<GeometryBuffer> reusable_geometry_;
+    unsigned long long geometry_buffer_allocations_ = 0;
     int inject_geometry_allocation_countdown_ = 0;
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int inject_texture_allocation_failure_ = 0;
@@ -756,6 +763,8 @@ private:
 
     bool make_geometry_buffer(GeometryBuffer &out, size_t bytes, const void *data);
     void free_geometry_buffer(GeometryBuffer &buffer);
+    bool make_dynamic_geometry_buffer(GeometryBuffer &, unsigned, size_t, const void *);
+    void recycle_geometry_buffer(GeometryBuffer &);
     void free_texture(Texture &texture);
     bool transfer_texture(Texture &, int, int, int, int, const void *, unsigned char *, unsigned = 0);
     bool upload_texture_in_frame(Texture &, int, int, int, int, const void *);
@@ -1210,7 +1219,24 @@ bool Dx12Device::make_geometry_buffer(GeometryBuffer &out, size_t bytes, const v
     if (data) memcpy(out.mapped, data, bytes);
     geometry_memory_.buffers += bytes;
     ++geometry_memory_.nbuffers;
+    ++geometry_buffer_allocations_;
     return true;
+}
+
+bool Dx12Device::make_dynamic_geometry_buffer(GeometryBuffer &out, unsigned owner,
+                                              size_t bytes, const void *data) {
+    if (!inject_geometry_allocation_countdown_ && reusable_geometry_.take(owner, bytes, out)) {
+        if (data) memcpy(out.mapped, data, bytes);
+        return true;
+    }
+    return make_geometry_buffer(out, bytes, data);
+}
+
+void Dx12Device::recycle_geometry_buffer(GeometryBuffer &buffer) {
+    auto owner = geometries_.find(buffer.recycle_owner);
+    if (owner != geometries_.end() && reusable_geometry_.put(buffer.recycle_owner, buffer)) {
+        buffer = {};
+    } else free_geometry_buffer(buffer);
 }
 
 void Dx12Device::free_geometry_buffer(GeometryBuffer &buffer) {
@@ -2187,7 +2213,7 @@ void Dx12Device::collect_retired_targets(unsigned index) {
     retired_targets_[index].clear();
     for (Texture &texture : retired_textures_[index]) free_texture(texture);
     retired_textures_[index].clear();
-    for (GeometryBuffer &buffer : retired_geometry_[index]) free_geometry_buffer(buffer);
+    for (GeometryBuffer &buffer : retired_geometry_[index]) recycle_geometry_buffer(buffer);
     retired_geometry_[index].clear();
     for (ID3D12Resource *upload : retired_uploads_[index]) upload->Release();
     retired_uploads_[index].clear();
@@ -3005,6 +3031,19 @@ int Dx12Device::geometry_allocation_failure_probe() {
     return mare::engine::rhi::geometry_allocation_failure_probe(*this, inject_geometry_allocation_countdown_);
 }
 
+int Dx12Device::dynamic_geometry_reuse_probe(bool free_in_frame) {
+    if (!native_ready_ || frame_open_) return -1;
+    const auto reused = reusable_geometry_.reuses();
+    const int result = mare::engine::rhi::dynamic_geometry_reuse_probe(
+        *this, geometry_buffer_allocations_, inject_geometry_allocation_countdown_, free_in_frame,
+        [this](const rhi_geometry_t &g) {
+            const auto &geometry = geometries_.at(g.vao);
+            return std::make_pair(geometry.vertices.mapped, geometry.instances.mapped);
+        });
+    return result == 1 && reusable_geometry_.reuses() >= reused + 320 &&
+           reusable_geometry_.count() == 0 && reusable_geometry_.bytes() == 0 ? 1 : 0;
+}
+
 int Dx12Device::texture_device_removed_probe() {
     if (!native_ready_ || frame_open_) return -1;
     const unsigned char pixels[4] = {23, 42, 63, 84};
@@ -3079,6 +3118,7 @@ void Dx12Device::geometry_free(rhi_geometry_t *g) {
         return;
     }
     if (frame_open_) {
+        reusable_geometry_.erase(g->vao, [this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
         for (GeometryBuffer *buffer : {&it->second.vertices, &it->second.indices, &it->second.instances})
             if (buffer->resource) retired_geometry_[frame_index_].push_back(*buffer);
         geometries_.erase(it);
@@ -3086,6 +3126,7 @@ void Dx12Device::geometry_free(rhi_geometry_t *g) {
         return;
     }
     if (!wait_gpu()) return;
+    reusable_geometry_.erase(g->vao, [this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
     free_geometry_buffer(it->second.vertices);
     free_geometry_buffer(it->second.indices);
     free_geometry_buffer(it->second.instances);
@@ -3106,11 +3147,14 @@ void Dx12Device::geometry_update(rhi_geometry_t *g, const void *verts, int nvert
     GeometryBuffer &buffer = it->second.vertices;
     if (frame_open_ || bytes > buffer.bytes) {
         GeometryBuffer replacement;
-        if (!make_geometry_buffer(replacement, bytes, verts)) {
+        if (!make_dynamic_geometry_buffer(replacement, g->vao, bytes, verts)) {
             record_backend_error();
             return;
         }
-        if (frame_open_) retired_geometry_[frame_index_].push_back(buffer);
+        if (frame_open_) {
+            buffer.recycle_owner = g->vao;
+            retired_geometry_[frame_index_].push_back(buffer);
+        }
         else free_geometry_buffer(buffer);
         buffer = replacement;
     } else memcpy(buffer.mapped, verts, bytes);
@@ -3133,12 +3177,16 @@ void Dx12Device::geometry_instances(rhi_geometry_t *g, const void *data, int n) 
     if (frame_open_ || n > geometry.instance_capacity) {
         int capacity = n > geometry.instance_capacity ? n : geometry.instance_capacity;
         GeometryBuffer replacement;
-        if (!make_geometry_buffer(replacement, (size_t)capacity * geometry.instance_stride, nullptr)) {
+        if (!make_dynamic_geometry_buffer(replacement, g->vao,
+                                          (size_t)capacity * geometry.instance_stride, nullptr)) {
             record_backend_error();
             return;
         }
         memcpy(replacement.mapped, data, bytes);
-        if (frame_open_) retired_geometry_[frame_index_].push_back(geometry.instances);
+        if (frame_open_) {
+            geometry.instances.recycle_owner = g->vao;
+            retired_geometry_[frame_index_].push_back(geometry.instances);
+        }
         else free_geometry_buffer(geometry.instances);
         geometry.instances = replacement;
         geometry.instance_capacity = capacity;
@@ -3827,6 +3875,14 @@ int dx12_geometry_allocation_failure_probe() {
 #ifdef MARE_DX12_HEADERS
     return static_cast<Dx12Device &>(dx12_device()).geometry_allocation_failure_probe();
 #else
+    return -1;
+#endif
+}
+int dx12_dynamic_geometry_reuse_probe(bool free_in_frame) {
+#ifdef MARE_DX12_HEADERS
+    return static_cast<Dx12Device &>(dx12_device()).dynamic_geometry_reuse_probe(free_in_frame);
+#else
+    (void)free_in_frame;
     return -1;
 #endif
 }

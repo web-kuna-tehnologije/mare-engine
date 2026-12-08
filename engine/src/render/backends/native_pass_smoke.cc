@@ -47,6 +47,8 @@ int main(int argc, char **argv) {
     const bool test_vk_window_lifecycle = std::strcmp(backend, "vulkan-window-lifecycle") == 0;
     const bool test_vk_geometry_alloc = std::strcmp(backend, "vulkan-geometry-allocation-failure") == 0;
     const bool test_dx12_geometry_alloc = std::strcmp(backend, "dx12-geometry-allocation-failure") == 0;
+    const bool test_vk_geometry_reuse = std::strcmp(backend, "vulkan-dynamic-geometry-reuse") == 0;
+    const bool test_dx12_geometry_reuse = std::strcmp(backend, "dx12-dynamic-geometry-reuse") == 0;
 #ifndef _WIN32
     if (test_vk_window_lifecycle) {
         std::fprintf(stderr, "Vulkan window lifecycle smoke mode requires Win32\n");
@@ -56,6 +58,8 @@ int main(int argc, char **argv) {
     if (test_vk_window_lifecycle) backend = "vulkan";
     if (test_vk_geometry_alloc) backend = "vulkan";
     if (test_dx12_geometry_alloc) backend = "dx12";
+    if (test_vk_geometry_reuse) backend = "vulkan";
+    if (test_dx12_geometry_reuse) backend = "dx12";
     const bool inject_signal_failure = std::strcmp(backend, "dx12-signal") == 0;
     const bool inject_transfer_failure = std::strcmp(backend, "dx12-transfer") == 0;
     const bool inject_mip_failure = std::strcmp(backend, "dx12-mip-failure") == 0;
@@ -119,6 +123,26 @@ int main(int argc, char **argv) {
     rhi_select(backend);
     rhi_set_native_window(window->native_window_handle(), window->native_instance_handle());
     rhi_init();
+
+    if (test_vk_geometry_reuse || test_dx12_geometry_reuse) {
+        bool passed = true;
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            const int result = test_vk_geometry_reuse
+                ? mare::engine::rhi::vulkan_dynamic_geometry_reuse_probe(cycle != 0)
+                : mare::engine::rhi::dx12_dynamic_geometry_reuse_probe(cycle != 0);
+            if (result != 1) { passed = false; break; }
+        }
+        const int debug_errors = test_dx12_geometry_reuse && std::getenv("MARE_DX12_DEBUG")
+            ? mare::engine::rhi::dx12_debug_errors() : 0;
+        rhi_shutdown();
+        const rhi_mem_t remaining = rhi_memory();
+        if (!passed || debug_errors || remaining.buffers || remaining.nbuffers ||
+            rhi_check_errors("dynamic geometry reuse shutdown")) {
+            std::fprintf(stderr, "%s dynamic geometry reuse or shutdown failed\n", backend);
+            return 1;
+        }
+        return 0;
+    }
 
     if (test_vk_texture_lost) {
         for (int mode = 0; mode < 5; ++mode) {

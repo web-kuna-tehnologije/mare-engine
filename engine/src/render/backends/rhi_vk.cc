@@ -20,6 +20,7 @@
 #include "anisotropy.hh"
 #include "native_geometry_layout.hh"
 #include "native_geometry_failure_probe.hh"
+#include "native_geometry_reuse.hh"
 #include "native_shader_package.hh"
 #include "texture_pixels.hh"
 
@@ -171,6 +172,7 @@ public:
             free_geometry_buffer(entry.second.instances);
         }
         geometries_.clear();
+        reusable_geometry_.clear([this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
         for (auto &entry : native_pipelines_) free_native_pipeline(entry.second);
         native_pipelines_.clear();
@@ -272,6 +274,7 @@ public:
     rhi_stats_t frame_stats() override { return geometry_stats_; }
     int render_selftest_passed() const { return render_ok_; }
     int geometry_allocation_failure_probe();
+    int dynamic_geometry_reuse_probe(bool free_in_frame);
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int test_arm_geometry_allocation_failure(int countdown) {
         if (!native_ready_ || countdown < 1 || inject_geometry_allocation_countdown_) return 0;
@@ -369,6 +372,7 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         void *mapped = nullptr;
         size_t bytes = 0;
+        unsigned recycle_owner = 0;
     };
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
     GeometryBuffer probe_backbuffer_;
@@ -518,6 +522,8 @@ private:
     std::unordered_map<unsigned, Geometry> geometries_;
     unsigned next_geometry_ = 1;
     rhi_mem_t geometry_memory_ = {};
+    NativeGeometryReuse<GeometryBuffer> reusable_geometry_;
+    unsigned long long geometry_buffer_allocations_ = 0;
     int inject_geometry_allocation_countdown_ = 0;
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int inject_texture_allocation_failure_ = 0;
@@ -593,6 +599,8 @@ private:
     void selftest_render();
     bool make_geometry_buffer(GeometryBuffer &, size_t, VkBufferUsageFlags, const void *);
     void free_geometry_buffer(GeometryBuffer &);
+    bool make_dynamic_geometry_buffer(GeometryBuffer &, unsigned, size_t, const void *);
+    void recycle_geometry_buffer(GeometryBuffer &);
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
     void free_native_pipeline(NativePipeline &);
     void free_native_draw(NativeDrawResources &);
@@ -697,7 +705,24 @@ bool VulkanDevice::make_geometry_buffer(GeometryBuffer &out, size_t bytes,
     if (data) memcpy(out.mapped, data, bytes);
     geometry_memory_.buffers += bytes;
     ++geometry_memory_.nbuffers;
+    ++geometry_buffer_allocations_;
     return true;
+}
+
+bool VulkanDevice::make_dynamic_geometry_buffer(GeometryBuffer &out, unsigned owner,
+                                                size_t bytes, const void *data) {
+    if (!inject_geometry_allocation_countdown_ && reusable_geometry_.take(owner, bytes, out)) {
+        if (data) memcpy(out.mapped, data, bytes);
+        return true;
+    }
+    return make_geometry_buffer(out, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, data);
+}
+
+void VulkanDevice::recycle_geometry_buffer(GeometryBuffer &buffer) {
+    auto owner = geometries_.find(buffer.recycle_owner);
+    if (owner != geometries_.end() && reusable_geometry_.put(buffer.recycle_owner, buffer)) {
+        buffer = {};
+    } else free_geometry_buffer(buffer);
 }
 
 void VulkanDevice::free_geometry_buffer(GeometryBuffer &buffer) {
@@ -766,7 +791,7 @@ void VulkanDevice::collect_retired_targets() {
     retired_textures_.clear();
     for (VkSampler sampler : retired_samplers_) vkDestroySampler(device_, sampler, nullptr);
     retired_samplers_.clear();
-    for (GeometryBuffer &buffer : retired_geometry_) free_geometry_buffer(buffer);
+    for (GeometryBuffer &buffer : retired_geometry_) recycle_geometry_buffer(buffer);
     retired_geometry_.clear();
 }
 
@@ -1986,6 +2011,19 @@ int VulkanDevice::geometry_allocation_failure_probe() {
     return mare::engine::rhi::geometry_allocation_failure_probe(*this, inject_geometry_allocation_countdown_);
 }
 
+int VulkanDevice::dynamic_geometry_reuse_probe(bool free_in_frame) {
+    if (!native_ready_ || frame_open_) return -1;
+    const auto reused = reusable_geometry_.reuses();
+    const int result = mare::engine::rhi::dynamic_geometry_reuse_probe(
+        *this, geometry_buffer_allocations_, inject_geometry_allocation_countdown_, free_in_frame,
+        [this](const rhi_geometry_t &g) {
+            const auto &geometry = geometries_.at(g.vao);
+            return std::make_pair(geometry.vertices.mapped, geometry.instances.mapped);
+        });
+    return result == 1 && reusable_geometry_.reuses() >= reused + 320 &&
+           reusable_geometry_.count() == 0 && reusable_geometry_.bytes() == 0 ? 1 : 0;
+}
+
 rhi_geometry_t VulkanDevice::geometry_make(const rhi_layout_t *layout, const void *verts, int nverts,
                                           const unsigned *indices, int nindices) {
     NativeGeometryLayout saved_layout;
@@ -2039,6 +2077,7 @@ void VulkanDevice::geometry_free(rhi_geometry_t *g) {
         return;
     }
     if (frame_open_) {
+        reusable_geometry_.erase(g->vao, [this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
         for (GeometryBuffer *buffer : {&it->second.vertices, &it->second.indices, &it->second.instances})
             if (buffer->buffer) retired_geometry_.push_back(*buffer);
         geometries_.erase(it);
@@ -2046,6 +2085,7 @@ void VulkanDevice::geometry_free(rhi_geometry_t *g) {
         return;
     }
     if (!wait_device_idle("free geometry")) return;
+    reusable_geometry_.erase(g->vao, [this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
     free_geometry_buffer(it->second.vertices);
     free_geometry_buffer(it->second.indices);
     free_geometry_buffer(it->second.instances);
@@ -2066,11 +2106,14 @@ void VulkanDevice::geometry_update(rhi_geometry_t *g, const void *verts, int nve
     GeometryBuffer &buffer = it->second.vertices;
     if (frame_open_ || bytes > buffer.bytes) {
         GeometryBuffer replacement;
-        if (!make_geometry_buffer(replacement, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, verts)) {
+        if (!make_dynamic_geometry_buffer(replacement, g->vao, bytes, verts)) {
             record_backend_error();
             return;
         }
-        if (frame_open_) retired_geometry_.push_back(buffer);
+        if (frame_open_) {
+            buffer.recycle_owner = g->vao;
+            retired_geometry_.push_back(buffer);
+        }
         else free_geometry_buffer(buffer);
         buffer = replacement;
     } else memcpy(buffer.mapped, verts, bytes);
@@ -2093,13 +2136,16 @@ void VulkanDevice::geometry_instances(rhi_geometry_t *g, const void *data, int n
     if (frame_open_ || n > geometry.instance_capacity) {
         int capacity = n > geometry.instance_capacity ? n : geometry.instance_capacity;
         GeometryBuffer replacement;
-        if (!make_geometry_buffer(replacement, (size_t)capacity * geometry.instance_stride,
-                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, nullptr)) {
+        if (!make_dynamic_geometry_buffer(replacement, g->vao,
+                                          (size_t)capacity * geometry.instance_stride, nullptr)) {
             record_backend_error();
             return;
         }
         memcpy(replacement.mapped, data, bytes);
-        if (frame_open_) retired_geometry_.push_back(geometry.instances);
+        if (frame_open_) {
+            geometry.instances.recycle_owner = g->vao;
+            retired_geometry_.push_back(geometry.instances);
+        }
         else free_geometry_buffer(geometry.instances);
         geometry.instances = replacement;
         geometry.instance_capacity = capacity;
@@ -4921,6 +4967,9 @@ Device &vulkan_device() { static VulkanDevice d; return d; }
 int vulkan_geometry_allocation_failure_probe() {
     return static_cast<VulkanDevice &>(vulkan_device()).geometry_allocation_failure_probe();
 }
+int vulkan_dynamic_geometry_reuse_probe(bool free_in_frame) {
+    return static_cast<VulkanDevice &>(vulkan_device()).dynamic_geometry_reuse_probe(free_in_frame);
+}
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
 int vulkan_test_arm_geometry_allocation_failure(int countdown) {
     return static_cast<VulkanDevice &>(vulkan_device()).test_arm_geometry_allocation_failure(countdown);
@@ -5053,6 +5102,7 @@ public:
 
 Device &vulkan_device() { static VulkanDevice d; return d; }
 int vulkan_geometry_allocation_failure_probe() { return -1; }
+int vulkan_dynamic_geometry_reuse_probe(bool) { return -1; }
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
 int vulkan_test_arm_geometry_allocation_failure(int) { return 0; }
 int vulkan_test_arm_texture_allocation_failure(int) { return 0; }
