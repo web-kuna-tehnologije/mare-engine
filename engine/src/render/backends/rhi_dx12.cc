@@ -7,6 +7,7 @@
 #include "native_geometry_layout.hh"
 #include "native_geometry_failure_probe.hh"
 #include "native_geometry_reuse.hh"
+#include "native_gpu_timing.hh"
 #include "native_shader_package.hh"
 #include "texture_pixels.hh"
 
@@ -162,6 +163,8 @@ public:
         if (rtv_heap_) { rtv_heap_->Release(); rtv_heap_ = nullptr; }
         if (swapchain_) { swapchain_->Release(); swapchain_ = nullptr; }
         if (fence_) { fence_->Release(); fence_ = nullptr; }
+        if (timer_readback_) { timer_readback_->Release(); timer_readback_ = nullptr; }
+        if (timer_heap_) { timer_heap_->Release(); timer_heap_ = nullptr; }
         if (queue_) { queue_->Release(); queue_ = nullptr; }
         if (device_) { device_->Release(); device_ = nullptr; }
         if (adapter_obj_) { adapter_obj_->Release(); adapter_obj_ = nullptr; }
@@ -175,6 +178,10 @@ public:
         present_count_ = 0;
         geometry_stats_ = {};
         anisotropy_ = 1.f;
+        timer_state_ = {};
+        timer_tick_ms_ = 0.0;
+        timers_available_ = false;
+        timer_frame_ready_ = false;
     }
 
     rhi_frame_result_t frame_begin(int w, int h, float r, float g, float b) override {
@@ -218,6 +225,8 @@ public:
             if (index >= 2) fail("invalid swapchain backbuffer index");
             return RHI_FRAME_ERROR;
         }
+        if (!collect_gpu_timers(index)) return RHI_FRAME_ERROR;
+        timer_frame_ready_ = false;
         const double retire_start = trace_frame ? diag_now() : 0.0;
         collect_retired_targets(index);
         if (trace_frame) metric_set(metric_id("rhi.frame_retire_ms"), (diag_now() - retire_start) * 1000.0);
@@ -226,6 +235,10 @@ public:
         if (FAILED(hr)) {
             fail_hresult("command allocator/list reset failed", hr);
             return RHI_FRAME_ERROR;
+        }
+        if (timers_available_) {
+            timer_state_.prepare(index);
+            timer_frame_ready_ = true;
         }
 
         D3D12_RESOURCE_BARRIER barrier = {};
@@ -275,6 +288,7 @@ public:
         if (active_target_) end_target();
         frame_open_ = false;
         const unsigned index = frame_index_;
+        timer_frame_ready_ = false;
         D3D12_RESOURCE_BARRIER barrier = {};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition.pResource = targets_[index];
@@ -282,6 +296,16 @@ public:
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         command_list_->ResourceBarrier(1, &barrier);
+        if (timers_available_) {
+            const UINT query_base = index * NativeGpuTiming::queries_per_frame;
+            for (int scope = 0; scope < timer_state_.count(); ++scope) {
+                if (!timer_state_.issued(index, scope)) continue;
+                const UINT first_query = query_base + scope * 2;
+                command_list_->ResolveQueryData(
+                    timer_heap_, D3D12_QUERY_TYPE_TIMESTAMP, first_query, 2,
+                    timer_readback_, first_query * sizeof(uint64_t));
+            }
+        }
         const HRESULT close_result = command_list_->Close();
         if (FAILED(close_result)) {
             fail_hresult("command list close failed", close_result);
@@ -363,6 +387,30 @@ public:
     int backbuffer_wait_failure_probe();
 #endif
     rhi_mem_t memory() override;
+    int gpu_timers_supported() override { return native_ready_ && timers_available_; }
+    int gpu_scope(const char *name) override { return timer_state_.scope(name); }
+    const char *gpu_scope_name(int scope) override { return timer_state_.name(scope); }
+    int gpu_scope_count() override { return timer_state_.count(); }
+    float gpu_ms(int scope) override { return timer_state_.ms(scope); }
+    void gpu_begin(int scope) override {
+        const int query = frame_open_ && timer_frame_ready_ ? timer_state_.begin(scope) : -1;
+        if (query < 0) {
+            record_backend_error();
+            LOG_ERROR("rhi", "dx12: GPU scope requires an open timestamp-enabled frame and a nonnested, unused scope");
+            return;
+        }
+        command_list_->EndQuery(timer_heap_, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)query);
+    }
+    void gpu_end() override {
+        const int query = frame_open_ && timer_frame_ready_ ? timer_state_.end() : -1;
+        if (query < 0) {
+            record_backend_error();
+            LOG_ERROR("rhi", "dx12: GPU scope end without a matching begin");
+            return;
+        }
+        command_list_->EndQuery(timer_heap_, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)query);
+    }
+    void gpu_collect() override {}
     void frame_stats_reset() override { geometry_stats_ = {}; }
     rhi_stats_t frame_stats() override { return geometry_stats_; }
     unsigned long long native_present_count() const { return present_count_; }
@@ -644,6 +692,11 @@ private:
     unsigned rtv_stride_ = 0;
     UINT64 fence_value_ = 0;
     UINT64 frame_fence_values_[2] = {};
+    NativeGpuTiming timer_state_;
+    ID3D12QueryHeap *timer_heap_ = nullptr;
+    ID3D12Resource *timer_readback_ = nullptr;
+    double timer_tick_ms_ = 0.0;
+    bool timers_available_ = false, timer_frame_ready_ = false;
     HMODULE d3d12_lib_ = nullptr, dxgi_lib_ = nullptr;
     IDXGIFactory6 *factory_ = nullptr;
     IDXGIAdapter1 *adapter_obj_ = nullptr;
@@ -859,6 +912,33 @@ private:
                 return false;
             }
         }
+        return true;
+    }
+
+    bool collect_gpu_timers(unsigned frame_slot) {
+        if (!timers_available_) return true;
+        const size_t query_base = frame_slot * NativeGpuTiming::queries_per_frame;
+        const D3D12_RANGE read_range = {
+            (SIZE_T)(query_base * sizeof(uint64_t)),
+            (SIZE_T)((query_base + NativeGpuTiming::queries_per_frame) * sizeof(uint64_t))};
+        void *mapped = nullptr;
+        const HRESULT result = timer_readback_->Map(0, &read_range, &mapped);
+        if (FAILED(result) || !mapped) {
+            fail_hresult("timestamp readback map failed", FAILED(result) ? result : E_POINTER);
+            return false;
+        }
+        const uint64_t *timestamps = static_cast<const uint64_t *>(mapped);
+        for (int scope = 0; scope < timer_state_.count(); ++scope) {
+            if (!timer_state_.issued(frame_slot, scope)) continue;
+            const uint64_t start = timestamps[query_base + scope * 2];
+            const uint64_t end = timestamps[query_base + scope * 2 + 1];
+            if (!timer_state_.complete(scope, start, end, 64, timer_tick_ms_)) {
+                timer_readback_->Unmap(0, nullptr);
+                fail("invalid completed timestamp scope result");
+                return false;
+            }
+        }
+        timer_readback_->Unmap(0, nullptr);
         return true;
     }
 
@@ -1127,6 +1207,33 @@ private:
             snprintf(why_, sizeof why_, "fence/event creation failed");
             return;
         }
+        UINT64 frequency = 0;
+        if (SUCCEEDED(queue_->GetTimestampFrequency(&frequency)) && frequency > 0) {
+            D3D12_QUERY_HEAP_DESC query = {};
+            query.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            query.Count = NativeGpuTiming::queries_per_frame * NativeGpuTiming::frame_slots;
+            if (SUCCEEDED(device_->CreateQueryHeap(&query, IID_PPV_ARGS(&timer_heap_))) && timer_heap_) {
+                D3D12_HEAP_PROPERTIES heap = {};
+                heap.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC buffer = {};
+                buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                buffer.Width = query.Count * sizeof(uint64_t);
+                buffer.Height = 1;
+                buffer.DepthOrArraySize = 1;
+                buffer.MipLevels = 1;
+                buffer.SampleDesc.Count = 1;
+                buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (SUCCEEDED(device_->CreateCommittedResource(
+                        &heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&timer_readback_))) &&
+                    timer_readback_) {
+                    timers_available_ = true;
+                    timer_tick_ms_ = 1000.0 / static_cast<double>(frequency);
+                }
+            }
+        }
+        if (!timers_available_)
+            LOG_WARN("rhi", "dx12: GPU timestamp queries unavailable; per-pass GPU times will read 0");
         if (!make_pipeline(serialize) || !refresh_targets()) return;
 
         native_ready_ = true;
