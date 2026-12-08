@@ -207,7 +207,13 @@ float rhi_anisotropy(void);
 float rhi_anisotropy_max(void);
 void  rhi_set_anisotropy(float level);         // also re-applies to the mipmapped textures already made
 
-typedef struct rhi_mem_t { size_t textures, targets, buffers; int ntextures, nbuffers; } rhi_mem_t;
+typedef struct rhi_mem_t {
+    size_t textures, targets, buffers;
+    int ntextures, nbuffers;
+    // Disjoint subsets of buffers, not additional allocations. Zero when not tracked.
+    size_t cached_geometry_bytes, cached_draw_bytes, pending_dynamic_bytes;
+    int cached_geometry_count, cached_draw_count, pending_dynamic_count;
+} rhi_mem_t;
 rhi_mem_t rhi_memory(void);
 
 #ifdef __cplusplus

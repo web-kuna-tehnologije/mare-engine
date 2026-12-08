@@ -143,6 +143,13 @@ int dynamic_geometry_reuse_probe(Device &device, const unsigned long long &alloc
         }
         if (device.frame_stats().upload_bytes != 2 * (sizeof vertices + sizeof instances) ||
             device.check_errors("dynamic geometry reuse uploads")) passed = false;
+        const rhi_mem_t moving_memory = device.memory();
+        if (moving_memory.pending_dynamic_count < 4 ||
+            moving_memory.pending_dynamic_bytes < 2 * (sizeof vertices + sizeof instances) ||
+            moving_memory.cached_geometry_bytes + moving_memory.cached_draw_bytes +
+                moving_memory.pending_dynamic_bytes > moving_memory.buffers ||
+            moving_memory.cached_geometry_count + moving_memory.cached_draw_count +
+                moving_memory.pending_dynamic_count > moving_memory.nbuffers) passed = false;
         if (passed && frame == 95 && free_in_frame) device.geometry_free(&geometry);
         if (device.frame_end() != RHI_FRAME_READY) passed = false;
         if (frame == 15) {
@@ -161,7 +168,9 @@ int dynamic_geometry_reuse_probe(Device &device, const unsigned long long &alloc
     }
     const rhi_mem_t after = device.memory();
     passed = passed && !geometry.vao && after.buffers == baseline.buffers &&
-             after.nbuffers == baseline.nbuffers && !device.check_errors("dynamic geometry reuse cleanup");
+             after.nbuffers == baseline.nbuffers && !after.cached_geometry_count &&
+             !after.cached_geometry_bytes && !after.pending_dynamic_count &&
+             !after.pending_dynamic_bytes && !device.check_errors("dynamic geometry reuse cleanup");
     if (passed)
         std::printf("dynamic geometry reuse: 96 frames, 384 updates, no allocations after frame 16, "
                     "warm-cache failure retention, in-frame payload isolation and %s cleanup passed\n",

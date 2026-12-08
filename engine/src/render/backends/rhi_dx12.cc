@@ -362,7 +362,7 @@ public:
     int backbuffer_capture_read(unsigned char *, size_t);
     int backbuffer_wait_failure_probe();
 #endif
-    rhi_mem_t memory() override { return geometry_memory_; }
+    rhi_mem_t memory() override;
     void frame_stats_reset() override { geometry_stats_ = {}; }
     rhi_stats_t frame_stats() override { return geometry_stats_; }
     unsigned long long native_present_count() const { return present_count_; }
@@ -2219,6 +2219,29 @@ void Dx12Device::backbuffer(int w, int h) {
     current_viewport_ = viewport;
     command_list_->RSSetViewports(1, &viewport);
     apply_scissor(width_, height_);
+}
+
+rhi_mem_t Dx12Device::memory() {
+    rhi_mem_t result = geometry_memory_;
+    result.cached_geometry_bytes = reusable_geometry_.bytes();
+    result.cached_geometry_count = static_cast<int>(reusable_geometry_.count());
+    for (const auto &frame : retired_geometry_) {
+        for (const GeometryBuffer &buffer : frame) {
+            result.pending_dynamic_bytes += buffer.bytes;
+            if (buffer.bytes) ++result.pending_dynamic_count;
+        }
+    }
+#ifdef MARE_EXPERIMENTAL_NATIVE_UI
+    result.cached_draw_bytes = cached_native_draw_bytes_;
+    result.cached_draw_count = static_cast<int>(cached_native_draw_count_);
+    for (const auto &frame : retired_native_draws_) {
+        for (const NativeDrawResources &draw : frame) {
+            result.pending_dynamic_bytes += draw.uniforms.bytes;
+            if (draw.uniforms.bytes) ++result.pending_dynamic_count;
+        }
+    }
+#endif
+    return result;
 }
 
 void Dx12Device::collect_retired_targets(unsigned index) {

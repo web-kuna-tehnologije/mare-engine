@@ -266,7 +266,7 @@ public:
     }
     int texture_readback(const rhi_texture_t *, unsigned char *, size_t);
     int texture_mip_readback(const rhi_texture_t *, unsigned, unsigned char *, size_t);
-    rhi_mem_t memory() override { return geometry_memory_; }
+    rhi_mem_t memory() override;
     float anisotropy() override { return anisotropy_; }
     float anisotropy_max() override { return anisotropy_max_; }
     void set_anisotropy(float level) override;
@@ -737,6 +737,25 @@ void VulkanDevice::free_geometry_buffer(GeometryBuffer &buffer) {
         --geometry_memory_.nbuffers;
     }
     buffer = {};
+}
+
+rhi_mem_t VulkanDevice::memory() {
+    rhi_mem_t result = geometry_memory_;
+    result.cached_geometry_bytes = reusable_geometry_.bytes();
+    result.cached_geometry_count = static_cast<int>(reusable_geometry_.count());
+    for (const GeometryBuffer &buffer : retired_geometry_) {
+        result.pending_dynamic_bytes += buffer.bytes;
+        if (buffer.bytes) ++result.pending_dynamic_count;
+    }
+#ifdef MARE_EXPERIMENTAL_NATIVE_UI
+    result.cached_draw_bytes = cached_native_draw_bytes_;
+    result.cached_draw_count = static_cast<int>(cached_native_draw_count_);
+    for (const NativeDrawResources &draw : retired_native_draws_) {
+        result.pending_dynamic_bytes += draw.uniforms.bytes;
+        if (draw.uniforms.bytes) ++result.pending_dynamic_count;
+    }
+#endif
+    return result;
 }
 
 void VulkanDevice::free_texture(Texture &texture) {
