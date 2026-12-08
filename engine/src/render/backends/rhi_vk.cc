@@ -21,6 +21,7 @@
 #include "native_geometry_layout.hh"
 #include "native_geometry_failure_probe.hh"
 #include "native_geometry_reuse.hh"
+#include "native_gpu_timing.hh"
 #include "native_shader_package.hh"
 #include "texture_pixels.hh"
 
@@ -185,6 +186,10 @@ public:
         if (viewport_probe_pipeline_) vkDestroyPipeline(device_, viewport_probe_pipeline_, nullptr);
         viewport_probe_pipeline_ = VK_NULL_HANDLE;
         destroy_native_swapchain();
+        if (timer_pool_) vkDestroyQueryPool(device_, timer_pool_, nullptr);
+        timer_pool_ = VK_NULL_HANDLE;
+        timer_state_ = {};
+        timer_attempted_ = timer_frame_ready_ = false;
         if (instance_ && surface_ && vkDestroySurfaceKHR) {
             vkDestroySurfaceKHR(instance_, surface_, nullptr);
             surface_ = VK_NULL_HANDLE;
@@ -267,6 +272,14 @@ public:
     int texture_readback(const rhi_texture_t *, unsigned char *, size_t);
     int texture_mip_readback(const rhi_texture_t *, unsigned, unsigned char *, size_t);
     rhi_mem_t memory() override;
+    int gpu_timers_supported() override;
+    int gpu_scope(const char *name) override { return timer_state_.scope(name); }
+    const char *gpu_scope_name(int scope) override { return timer_state_.name(scope); }
+    int gpu_scope_count() override { return timer_state_.count(); }
+    float gpu_ms(int scope) override { return timer_state_.ms(scope); }
+    void gpu_begin(int scope) override;
+    void gpu_end() override;
+    void gpu_collect() override {}
     float anisotropy() override { return anisotropy_; }
     float anisotropy_max() override { return anisotropy_max_; }
     void set_anisotropy(float level) override;
@@ -524,6 +537,11 @@ private:
     unsigned next_geometry_ = 1;
     rhi_mem_t geometry_memory_ = {};
     NativeGeometryReuse<GeometryBuffer> reusable_geometry_;
+    NativeGpuTiming timer_state_;
+    VkQueryPool timer_pool_ = VK_NULL_HANDLE;
+    unsigned timer_bits_ = 0;
+    bool timer_attempted_ = false, timer_frame_ready_ = false;
+    bool collect_gpu_timers();
     unsigned long long geometry_buffer_allocations_ = 0;
     int inject_geometry_allocation_countdown_ = 0;
     int inject_target_creation_stage_ = 0;
@@ -561,6 +579,8 @@ private:
     VKFN(vkCreatePipelineLayout); VKFN(vkDestroyPipelineLayout);
     VKFN(vkCreateGraphicsPipelines); VKFN(vkDestroyPipeline);
     VKFN(vkCreateComputePipelines); VKFN(vkCmdDispatch);
+    VKFN(vkCreateQueryPool); VKFN(vkDestroyQueryPool); VKFN(vkGetQueryPoolResults);
+    VKFN(vkCmdResetQueryPool); VKFN(vkCmdWriteTimestamp);
     VKFN(vkCreateCommandPool); VKFN(vkDestroyCommandPool); VKFN(vkAllocateCommandBuffers);
     VKFN(vkBeginCommandBuffer); VKFN(vkEndCommandBuffer);
     VKFN(vkCmdCopyBuffer); VKFN(vkCmdBeginRenderPass); VKFN(vkCmdEndRenderPass);
@@ -756,6 +776,68 @@ rhi_mem_t VulkanDevice::memory() {
     }
 #endif
     return result;
+}
+
+int VulkanDevice::gpu_timers_supported() {
+    if (!native_ready_) return 0;
+    if (timer_attempted_) return timer_pool_ != VK_NULL_HANDLE;
+    timer_attempted_ = true;
+    if (!timer_bits_ || !vkCreateQueryPool || !vkDestroyQueryPool ||
+        !vkGetQueryPoolResults || !vkCmdResetQueryPool || !vkCmdWriteTimestamp ||
+        !std::isfinite(limits_.timestampPeriod) || limits_.timestampPeriod <= 0) {
+        LOG_WARN("rhi", "vulkan: GPU timestamps unavailable on the selected graphics queue");
+        return 0;
+    }
+    VkQueryPoolCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = NativeGpuTiming::queries_per_frame;
+    const VkResult status = vkCreateQueryPool(device_, &info, nullptr, &timer_pool_);
+    if (status != VK_SUCCESS) {
+        timer_pool_ = VK_NULL_HANDLE;
+        note_device_lost("create GPU timestamp pool", status);
+        record_backend_error();
+        LOG_ERROR("rhi", "vulkan: GPU timestamp pool creation failed (%d)", (int)status);
+        return 0;
+    }
+    return 1;
+}
+
+void VulkanDevice::gpu_begin(int scope) {
+    const int query = frame_open_ && timer_frame_ready_ ? timer_state_.begin(scope) : -1;
+    if (query < 0) {
+        record_backend_error();
+        LOG_ERROR("rhi", "vulkan: GPU scope requires an open timestamp-enabled frame and a nonnested, unused scope");
+        return;
+    }
+    vkCmdWriteTimestamp(swap_command_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timer_pool_, (uint32_t)query);
+}
+
+void VulkanDevice::gpu_end() {
+    const int query = frame_open_ && timer_frame_ready_ ? timer_state_.end() : -1;
+    if (query < 0) {
+        record_backend_error();
+        LOG_ERROR("rhi", "vulkan: GPU scope end without a matching begin");
+        return;
+    }
+    vkCmdWriteTimestamp(swap_command_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timer_pool_, (uint32_t)query);
+}
+
+bool VulkanDevice::collect_gpu_timers() {
+    if (!timer_pool_) return true;
+    for (int scope = 0; scope < timer_state_.count(); ++scope) {
+        if (!timer_state_.issued(0, scope)) continue;
+        uint64_t values[4] = {};
+        const VkResult status = vkGetQueryPoolResults(device_, timer_pool_, scope * 2, 2,
+            sizeof values, values, 2 * sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (status != VK_SUCCESS || !values[1] || !values[3] ||
+            !timer_state_.complete(scope, values[0], values[2], timer_bits_, limits_.timestampPeriod / 1e6)) {
+            fail_native_frame("completed-frame GPU timestamps unavailable or invalid", status);
+            return false;
+        }
+    }
+    return true;
 }
 
 void VulkanDevice::free_texture(Texture &texture) {
@@ -2857,6 +2939,7 @@ void VulkanDevice::bring_up() {
             phys_ = candidate;
             props = p;
             gfx_family_ = graphics;
+            timer_bits_ = families[graphics].timestampValidBits;
             gfx_compute_ = (families[graphics].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
             nfamilies_ = count;
             if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) break;
@@ -2924,6 +3007,8 @@ void VulkanDevice::bring_up() {
     LOAD_D(vkCreatePipelineLayout); LOAD_D(vkDestroyPipelineLayout);
     LOAD_D(vkCreateGraphicsPipelines); LOAD_D(vkCreateComputePipelines); LOAD_D(vkDestroyPipeline);
     LOAD_D(vkCmdDispatch);
+    LOAD_D(vkCreateQueryPool); LOAD_D(vkDestroyQueryPool); LOAD_D(vkGetQueryPoolResults);
+    LOAD_D(vkCmdResetQueryPool); LOAD_D(vkCmdWriteTimestamp);
     LOAD_D(vkCreateCommandPool); LOAD_D(vkDestroyCommandPool); LOAD_D(vkAllocateCommandBuffers);
     LOAD_D(vkBeginCommandBuffer); LOAD_D(vkEndCommandBuffer);
     LOAD_D(vkCmdCopyBuffer); LOAD_D(vkCmdBeginRenderPass); LOAD_D(vkCmdEndRenderPass);
@@ -3944,6 +4029,8 @@ void VulkanDevice::begin_native_frame(float r, float g, float b) {
         fail_native_frame("frame fence wait failed", status);
         return;
     }
+    if (!collect_gpu_timers()) return;
+    timer_frame_ready_ = false;
     const double retire_start = trace_frame ? diag_now() : 0.0;
     collect_retired_targets();
     if (trace_frame) metric_set(metric_id("rhi.frame_retire_ms"), (diag_now() - retire_start) * 1000.0);
@@ -3984,6 +4071,11 @@ void VulkanDevice::begin_native_frame(float r, float g, float b) {
     if (status != VK_SUCCESS) {
         fail_native_frame("frame command begin failed", status);
         return;
+    }
+    if (timer_pool_) {
+        timer_state_.prepare(0);
+        vkCmdResetQueryPool(swap_command_, timer_pool_, 0, NativeGpuTiming::queries_per_frame);
+        timer_frame_ready_ = true;
     }
     VkClearValue clear = {};
     clear.color.float32[0] = r;
