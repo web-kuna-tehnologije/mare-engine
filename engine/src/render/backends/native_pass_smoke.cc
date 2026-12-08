@@ -16,7 +16,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#include <windows.h> // portability-ok: guarded Win32 GPU probe window controls
 #endif
 
 static unsigned long long present_count(const char *backend) {
