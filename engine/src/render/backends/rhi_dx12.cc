@@ -6,6 +6,7 @@
 #include "anisotropy.hh"
 #include "native_geometry_layout.hh"
 #include "native_geometry_failure_probe.hh"
+#include "native_shader_package.hh"
 #include "texture_pixels.hh"
 
 #include <cstdio>
@@ -60,6 +61,9 @@ namespace mare::engine::rhi {
 class Dx12Device final : public UnsupportedDevice {
 public:
     const char *backend_name() override { return "dx12"; }
+    int tessellation_supported() override {
+        return native_ready_ && native_game_tessellation_test_enabled();
+    }
 
     void init() override {
         if (!attempted_) bring_up();

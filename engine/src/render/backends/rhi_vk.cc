@@ -20,6 +20,7 @@
 #include "anisotropy.hh"
 #include "native_geometry_layout.hh"
 #include "native_geometry_failure_probe.hh"
+#include "native_shader_package.hh"
 #include "texture_pixels.hh"
 
 #include <cstring>
@@ -83,6 +84,9 @@ namespace mare::engine::rhi {
 class VulkanDevice final : public UnsupportedDevice {
 public:
     const char *backend_name() override { return "vulkan"; }
+    int tessellation_supported() override {
+        return ready_ && tessellation_shader_enabled_ && native_game_tessellation_test_enabled();
+    }
 
     void init() override {
         if (!attempted_) bring_up();
