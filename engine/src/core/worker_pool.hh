@@ -53,6 +53,7 @@ public:
 
     void submit(job_lane_t lane, job_fn fn, void *arg, job_counter_t counter = JOB_NO_COUNTER);
     void parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain);
+    void parallel_for_independent(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain);
 
     // C++ convenience: f(begin, end, slot) over [0, count) - same determinism contract
     template <class F>
@@ -93,6 +94,18 @@ private:
             if (head == tail) return false;
             j = ring[head % QUEUE_CAP]; ++head; return true;
         }
+        bool pop_counter(job_counter_t counter, Job &j) {
+            const unsigned count = tail - head;
+            for (unsigned i = 0; i < count; ++i) {
+                if (ring[(head + i) % QUEUE_CAP].counter != counter) continue;
+                j = ring[(head + i) % QUEUE_CAP];
+                for (unsigned k = i; k + 1 < count; ++k)
+                    ring[(head + k) % QUEUE_CAP] = ring[(head + k + 1) % QUEUE_CAP];
+                --tail;
+                return true;
+            }
+            return false;
+        }
     };
 
     // gen/in_use are atomic so that resolving a handle never races with another thread
@@ -104,8 +117,11 @@ private:
     void complete(job_counter_t c);
     void run_job(const Job &j);
     bool pop_pool(Job &j);
+    bool pop_counter(job_counter_t c, Job &j);
     bool pop_main(Job &j);
     bool help_once(bool on_main);
+    void wait_impl(job_counter_t c, bool independent);
+    void parallel_for_impl(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain, bool independent);
     void worker_main(int slot);
     void io_main(int slot);
     static void parallel_entry(void *p);

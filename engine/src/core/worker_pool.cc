@@ -111,6 +111,14 @@ bool WorkerPool::pop_pool(Job &j) {
     std::lock_guard<std::mutex> lk(pool_mutex_);
     return q_worker_.pop(j) || q_decode_.pop(j);
 }
+bool WorkerPool::pop_counter(job_counter_t c, Job &j) {
+    {
+        std::lock_guard<std::mutex> lk(pool_mutex_);
+        if (q_worker_.pop_counter(c, j) || q_decode_.pop_counter(c, j)) return true;
+    }
+    std::lock_guard<std::mutex> lk(io_mutex_);
+    return q_io_.pop_counter(c, j);
+}
 bool WorkerPool::pop_main(Job &j) {
     std::lock_guard<std::mutex> lk(main_mutex_);
     return q_main_.pop(j);
@@ -229,12 +237,23 @@ int WorkerPool::slot() {
 // waiting and helping
 
 void WorkerPool::wait(job_counter_t c) {
+    wait_impl(c, false);
+}
+
+void WorkerPool::wait_impl(job_counter_t c, bool independent) {
     CounterSlot *s = slot_of(c);
     if (!s) return;
     const bool main = on_main_thread();
     double idle_ms = 0;
     while (s->pending.load(std::memory_order_acquire) > 0) {
-        if (help_once(main)) continue;
+        if (independent) {
+            Job j;
+            if (pop_counter(c, j)) {
+                run_job(j);
+                continue;
+            }
+        }
+        if (!independent && help_once(main)) continue;
         // Nothing to help with: block until something completes. The short timeout covers the
         // window between the check above and the wait, and wake-ups from the I/O threads.
         pool_clock::time_point t0 = pool_clock::now();
@@ -313,6 +332,14 @@ void WorkerPool::parallel_entry(void *p) {
 }
 
 void WorkerPool::parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain) {
+    parallel_for_impl(lane, fn, arg, count, grain, false);
+}
+
+void WorkerPool::parallel_for_independent(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain) {
+    parallel_for_impl(lane, fn, arg, count, grain, true);
+}
+
+void WorkerPool::parallel_for_impl(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain, bool independent) {
     if (!fn || count <= 0) return;
     if (grain < 1) grain = 1;
     // Chunk boundaries are a function of (count, grain) only - never of the worker count - so a
@@ -333,7 +360,7 @@ void WorkerPool::parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int c
     if (!c) { parallel_entry(&st); return; }         // no counters left: run it all here
     for (int i = 0; i < helpers; ++i) submit(lane, parallel_entry, &st, c);
     parallel_entry(&st);
-    wait(c);                                         // st is on this stack: must not return early
+    wait_impl(c, independent);                       // st is on this stack: must not return early
 }
 
 int WorkerPool::drain_main(double budget_ms) {
@@ -415,6 +442,9 @@ void jobs_submit(job_lane_t lane, job_fn fn, void *arg, job_counter_t counter) {
 }
 void jobs_parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain) {
     WorkerPool::instance().parallel_for(lane, fn, arg, count, grain);
+}
+void jobs_parallel_for_independent(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain) {
+    WorkerPool::instance().parallel_for_independent(lane, fn, arg, count, grain);
 }
 int jobs_main_drain(double budget_ms) { return WorkerPool::instance().drain_main(budget_ms); }
 void jobs_wait_idle(void) { WorkerPool::instance().wait_idle(); }

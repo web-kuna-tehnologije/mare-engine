@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <climits>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -86,6 +87,7 @@ public:
     int gpu_nscopes = 0, gpu_frame = 0, gpu_open = -1, gpu_supported = -1;
     int occq_target = 0;
     bool frame_open = false;
+    int pending_texture_errors = 0;
 
     float anisotropy() { return rhi_aniso; }
     float anisotropy_max() { return rhi_aniso_max; }
@@ -101,6 +103,7 @@ public:
 
 void init() {
     frame_open = false;
+    pending_texture_errors = 0;
     // context is created by v3's app_create; query what the driver offers
     while (glGetError()) {}
     GLfloat m = 0; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &m);
@@ -116,8 +119,26 @@ const char *info() {
     return buf;
 }
 int check_errors(const char *where) {
-    int n = 0; GLenum e;
-    while ((e = glGetError()) != GL_NO_ERROR && n < 8) { LOG_ERROR("rhi", "GL error 0x%04x after %s", (unsigned)e, where); n++; }
+    int n = pending_texture_errors;
+    pending_texture_errors = 0;
+    GLenum e;
+    int drained = 0;
+    while (drained < 8 && (e = glGetError()) != GL_NO_ERROR) {
+        LOG_ERROR("rhi", "GL error 0x%04x after %s", (unsigned)e, where);
+        ++drained;
+    }
+    n = n > INT_MAX - drained ? INT_MAX : n + drained;
+    return n;
+}
+
+int texture_collect_errors(const char *where) {
+    GLenum e;
+    int n = 0;
+    while (n < 8 && (e = glGetError()) != GL_NO_ERROR) {
+        LOG_ERROR("rhi", "GL error 0x%04x after %s", (unsigned)e, where);
+        ++n;
+    }
+    pending_texture_errors = pending_texture_errors > INT_MAX - n ? INT_MAX : pending_texture_errors + n;
     return n;
 }
 
@@ -275,6 +296,60 @@ void backbuffer(int w, int h) {
 void read_pixels(int x, int y, int w, int h, unsigned char *rgba) {
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 }
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+int backbuffer_capture_read(int w, int h, unsigned char *rgba, size_t bytes) {
+    if (frame_open || w <= 0 || h <= 0 || !rgba ||
+        (size_t)w > std::numeric_limits<size_t>::max() / 4 / (size_t)h ||
+        bytes < (size_t)w * (size_t)h * 4) {
+        LOG_ERROR("rhi", "GL: invalid pre-swap backbuffer probe read");
+        return 0;
+    }
+    if (check_errors("before GL backbuffer probe")) return 0;
+    GLint old_read = 0, pack_buffer = 0, alignment = 0, row_length = 0, skip_rows = 0, skip_pixels = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    GLint old_buffer = 0, double_buffer = 0;
+    glGetIntegerv(GL_READ_BUFFER, &old_buffer);
+    glGetIntegerv(GL_DOUBLEBUFFER, &double_buffer);
+    GLint red = 0, green = 0, blue = 0, alpha = 0;
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &red);
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green);
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, &blue);
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &alpha);
+    const bool valid = double_buffer && red == 8 && green == 8 && blue == 8 && alpha == 8;
+    std::vector<unsigned char> pixels;
+    if (valid) {
+        pixels.resize((size_t)w * (size_t)h * 4);
+        glReadBuffer(GL_BACK);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+    glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+    glReadBuffer((GLenum)old_buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)old_read);
+    if (check_errors("GL backbuffer probe") || !valid) {
+        LOG_ERROR("rhi", "GL: unsupported backbuffer format or pre-swap read failed");
+        return 0;
+    }
+    const size_t row = (size_t)w * 4;
+    for (int y = 0; y < h; ++y)
+        std::memcpy(rgba + (size_t)y * row, pixels.data() + (size_t)(h - 1 - y) * row, row);
+    return 1;
+}
+#endif
 int target_read_rgba8(const rhi_target_t *t, unsigned char *rgba, size_t bytes) override {
     if (frame_open || !t || !t->fbo || !t->color.id || t->color.fmt != RHI_FMT_RGBA8 ||
         t->w <= 0 || t->h <= 0 || !rgba ||
@@ -400,6 +475,11 @@ rhi_pipeline_t pipeline_make(const rhi_pipeline_desc_t *d) {
     rhi_pipeline_t p = { .depth_test = d->depth_test, .depth_write = d->depth_write, .blend = d->blend };
     p.lines = d->lines;
     int tess = d->tcs && d->tes, geom = d->gs != NULL;
+    if (tess && !tessellation_supported()) {
+        LOG_ERROR("rhi", "GL: tessellation pipeline requires an enabled GL 4.0 context and patch entry points");
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return {};
+    }
     // every stage of one program takes the same version header; tessellation needs 4.00, a
     // geometry stage 1.50 (GL 3.2)
     const char *ver = tess ? "#version 400\n" : geom ? "#version 150\n" : GLSL_VERSION;
@@ -528,33 +608,64 @@ static void gl_format(rhi_format_t fmt, GLint *internal, GLenum *format, GLenum 
 }
 
 rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap, const void *data) {
+    texture_collect_errors("before texture creation");
     TextureBindingScope binding;
     rhi_texture_t t = { .w = w, .h = h, .fmt = fmt };
     GLint internal; GLenum format, type; gl_format(fmt, &internal, &format, &type);
     GLint wr = wrap == RHI_WRAP_REPEAT ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-    rhi_mem.textures += (size_t)w * h * format_bpp(fmt); rhi_mem.ntextures++;
-    glGenTextures(1, &t.id); glBindTexture(GL_TEXTURE_2D, t.id);
-    glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+    glGenTextures(1, &t.id);
+    int creation_errors = texture_collect_errors("texture name");
+    if (t.id && !creation_errors) {
+        glBindTexture(GL_TEXTURE_2D, t.id);
+        creation_errors += texture_collect_errors("texture binding");
+    }
+    if (t.id && !creation_errors) {
+        glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+        creation_errors += texture_collect_errors("texture storage");
+    }
+    if (creation_errors || !t.id) {
+        if (!creation_errors && pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        if (t.id) glDeleteTextures(1, &t.id);
+        texture_collect_errors("failed texture cleanup");
+        LOG_ERROR("rhi", "GL: texture creation failed (%dx%d)", w, h);
+        return {};
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                     filter == RHI_FILTER_MIPMAP ? GL_LINEAR_MIPMAP_LINEAR : filter == RHI_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST);
+    creation_errors += texture_collect_errors("texture minification filter");
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter == RHI_FILTER_NEAREST ? GL_NEAREST : GL_LINEAR);
+    creation_errors += texture_collect_errors("texture magnification filter");
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wr);
+    creation_errors += texture_collect_errors("texture horizontal wrap");
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wr);
+    creation_errors += texture_collect_errors("texture vertical wrap");
+    size_t extra = 0;
     if (filter == RHI_FILTER_MIPMAP) {
         glGenerateMipmap(GL_TEXTURE_2D);
-        size_t extra = 0;
+        creation_errors += texture_collect_errors("texture mipmaps");
         for (int mw = w, mh = h; mw > 1 || mh > 1;) {
             mw = mw > 1 ? mw / 2 : 1;
             mh = mh > 1 ? mh / 2 : 1;
             extra += (size_t)mw * mh * format_bpp(fmt);
         }
-        rhi_mip_extra_bytes[t.id] = extra;
-        rhi_mem.textures += extra;
         // only mipmapped textures benefit: anisotropy is about which mip a grazing pixel takes
         if (rhi_aniso_max > 1.f) {
             glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, rhi_aniso);
-            if (rhi_aniso_ntex < RHI_ANISO_TRACK) rhi_aniso_tex[rhi_aniso_ntex++] = t.id;
+            creation_errors += texture_collect_errors("texture anisotropy");
         }
+    }
+    if (creation_errors) {
+        if (t.id) glDeleteTextures(1, &t.id);
+        texture_collect_errors("failed texture cleanup");
+        LOG_ERROR("rhi", "GL: texture creation failed (%dx%d)", w, h);
+        return {};
+    }
+    rhi_mem.textures += (size_t)w * h * format_bpp(fmt) + extra;
+    rhi_mem.ntextures++;
+    if (filter == RHI_FILTER_MIPMAP) {
+        rhi_mip_extra_bytes[t.id] = extra;
+        if (rhi_aniso_max > 1.f && rhi_aniso_ntex < RHI_ANISO_TRACK)
+            rhi_aniso_tex[rhi_aniso_ntex++] = t.id;
     }
     return t;
 }
@@ -612,25 +723,48 @@ static void apply_layout(const rhi_layout_t *l, int buffer) {
 
 rhi_geometry_t geometry_make(const rhi_layout_t *layout, const void *verts, int nverts,
                              const unsigned *indices, int nindices) {
+    texture_collect_errors("before geometry creation");
+    if (!layout || layout->stride[0] <= 0 || layout->stride[1] < 0 ||
+        layout->nattrs < 0 || (layout->nattrs && !layout->attrs) ||
+        nverts < 0 || nindices < 0 || (nindices > 0 && !indices) ||
+        (size_t)nverts > (size_t)std::numeric_limits<GLsizeiptr>::max() / (size_t)layout->stride[0] ||
+        (size_t)nindices > (size_t)std::numeric_limits<GLsizeiptr>::max() / sizeof(unsigned) ||
+        (size_t)layout->stride[1] > (size_t)std::numeric_limits<GLsizeiptr>::max() / 256) {
+        LOG_ERROR("rhi", "GL: invalid geometry description");
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return {};
+    }
     rhi_geometry_t g = { .nverts = nverts, .nindices = nindices, .inst_stride = layout->stride[1] };
     glGenVertexArrays(1, &g.vao); glBindVertexArray(g.vao);
     glGenBuffers(1, &g.vbo); glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
     glBufferData(GL_ARRAY_BUFFER, (size_t)nverts * layout->stride[0], verts, GL_STATIC_DRAW);
-    rhi_mem.buffers += (size_t)nverts * layout->stride[0]; rhi_mem.nbuffers++;
     apply_layout(layout, 0);
     if (indices) {
         glGenBuffers(1, &g.ebo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.ebo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, nindices * sizeof(unsigned), indices, GL_STATIC_DRAW);
-        rhi_mem.buffers += (size_t)nindices * sizeof(unsigned); rhi_mem.nbuffers++;
     }
     if (g.inst_stride) {
         glGenBuffers(1, &g.ibo); glBindBuffer(GL_ARRAY_BUFFER, g.ibo);
         g.inst_capacity = 256; glBufferData(GL_ARRAY_BUFFER, (size_t)g.inst_capacity * g.inst_stride, 0, GL_STREAM_DRAW);
-        rhi_mem.buffers += (size_t)g.inst_capacity * g.inst_stride; rhi_mem.nbuffers++;
         apply_layout(layout, 1);
     }
     glBindVertexArray(0); rhi_bound_vao = 0;
+    const int errors = texture_collect_errors("geometry creation");
+    if (errors || !g.vao || !g.vbo || (indices && !g.ebo) || (g.inst_stride && !g.ibo)) {
+        if (!errors && pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        if (g.ibo) glDeleteBuffers(1, &g.ibo);
+        if (g.ebo) glDeleteBuffers(1, &g.ebo);
+        if (g.vbo) glDeleteBuffers(1, &g.vbo);
+        if (g.vao) glDeleteVertexArrays(1, &g.vao);
+        texture_collect_errors("failed geometry cleanup");
+        LOG_ERROR("rhi", "GL: geometry creation failed");
+        return {};
+    }
     g.vstride = layout->stride[0];
+    rhi_mem.buffers += (size_t)nverts * g.vstride;
+    ++rhi_mem.nbuffers;
+    if (g.ebo) { rhi_mem.buffers += (size_t)nindices * sizeof(unsigned); ++rhi_mem.nbuffers; }
+    if (g.ibo) { rhi_mem.buffers += (size_t)g.inst_capacity * g.inst_stride; ++rhi_mem.nbuffers; }
     return g;
 }
 
@@ -735,4 +869,14 @@ GlDevice &gl_device_impl() { static GlDevice d; return d; }
 } // namespace mare::engine::render
 
 // the abstract-device accessor (rhi_device.hh); the C ABI shims live in rhi.cc
-namespace mare::engine::rhi { Device &gl_device() { return mare::engine::render::gl_device_impl(); } }
+namespace mare::engine::rhi {
+Device &gl_device() { return mare::engine::render::gl_device_impl(); }
+int gl_backbuffer_capture_read(int width, int height, unsigned char *output, size_t bytes) {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    return static_cast<mare::engine::render::GlDevice &>(gl_device()).backbuffer_capture_read(width, height, output, bytes);
+#else
+    (void)width; (void)height; (void)output; (void)bytes;
+    return -1;
+#endif
+}
+}

@@ -31,7 +31,10 @@ struct NativeShaderSampler {
     bool shadow = false;
 };
 
-enum : unsigned { NATIVE_STAGE_VERTEX = 1, NATIVE_STAGE_FRAGMENT = 2, NATIVE_STAGE_GEOMETRY = 4 };
+enum : unsigned {
+    NATIVE_STAGE_VERTEX = 1, NATIVE_STAGE_FRAGMENT = 2, NATIVE_STAGE_GEOMETRY = 4,
+    NATIVE_STAGE_CONTROL = 8, NATIVE_STAGE_EVALUATION = 16
+};
 
 struct NativeDepthShader {
     const uint32_t *spirv = nullptr;
@@ -81,12 +84,15 @@ struct NativeShaderPackage {
     unsigned vertex_origin_mask = 0;
     bool lines = false;
     NativeGeometryShader geometry_shader = {};
+    NativeGeometryShader control_shader = {}, evaluation_shader = {};
+    int patch_vertices = 0;
+    unsigned evaluation_origin_mask = 0;
 };
 
 inline const NativeShaderPackage *find_native_shader_package(
     const NativeShaderPackage *packages, size_t count, const rhi_pipeline_desc_t *desc) {
     if ((!packages && count) || !desc || !desc->vs || !desc->fs || !desc->layout || desc->layout->nattrs < 0 ||
-        (desc->layout->nattrs && !desc->layout->attrs) || desc->tcs || desc->tes)
+        (desc->layout->nattrs && !desc->layout->attrs))
         return nullptr;
     for (size_t i = 0; i < count; ++i) {
         const NativeShaderPackage &package = packages[i];
@@ -96,6 +102,14 @@ inline const NativeShaderPackage *find_native_shader_package(
             std::strcmp(package.fragment_source, desc->fs) ||
             (!!package.geometry_shader.source != !!desc->gs) ||
             (desc->gs && std::strcmp(package.geometry_shader.source, desc->gs)) ||
+            (!!package.control_shader.source != !!desc->tcs) ||
+            (!!package.evaluation_shader.source != !!desc->tes) ||
+            (!!desc->tcs != !!desc->tes) ||
+            (desc->tcs && (std::strcmp(package.control_shader.source, desc->tcs) ||
+                          std::strcmp(package.evaluation_shader.source, desc->tes))) ||
+            package.patch_vertices != desc->patch_verts ||
+            (desc->tcs && (desc->gs || desc->lines ||
+                          (desc->patch_verts != 3 && desc->patch_verts != 4))) ||
             package.attribute_count != (size_t)desc->layout->nattrs)
             continue;
         size_t attribute = 0;
@@ -115,8 +129,15 @@ class NativeUniformState {
 public:
     bool init(const NativeShaderPackage &package) {
         if (!package.uniform_bytes || !package.uniform_stages ||
-            (package.uniform_stages & ~(NATIVE_STAGE_VERTEX | NATIVE_STAGE_GEOMETRY | NATIVE_STAGE_FRAGMENT)) ||
+            (package.uniform_stages & ~(NATIVE_STAGE_VERTEX | NATIVE_STAGE_GEOMETRY | NATIVE_STAGE_FRAGMENT |
+                                       NATIVE_STAGE_CONTROL | NATIVE_STAGE_EVALUATION)) ||
             ((package.uniform_stages & NATIVE_STAGE_GEOMETRY) && !package.geometry_shader.source) ||
+            ((package.uniform_stages & NATIVE_STAGE_CONTROL) && !package.control_shader.source) ||
+            ((package.uniform_stages & NATIVE_STAGE_EVALUATION) && !package.evaluation_shader.source) ||
+            (!!package.control_shader.source != !!package.evaluation_shader.source) ||
+            (package.control_shader.source ?
+                (package.geometry_shader.source || package.lines ||
+                 (package.patch_vertices != 3 && package.patch_vertices != 4)) : package.patch_vertices != 0) ||
             (package.uniform_count && !package.uniforms) ||
             (package.sampler_count && !package.samplers))
             return false;
@@ -146,8 +167,11 @@ public:
         for (size_t i = 0; i < package.sampler_count; ++i) {
             const NativeShaderSampler &sampler = package.samplers[i];
             if (!sampler.name || !*sampler.name || !sampler.stages ||
-                (sampler.stages & ~(NATIVE_STAGE_VERTEX | NATIVE_STAGE_GEOMETRY | NATIVE_STAGE_FRAGMENT)) ||
+                (sampler.stages & ~(NATIVE_STAGE_VERTEX | NATIVE_STAGE_GEOMETRY | NATIVE_STAGE_FRAGMENT |
+                                    NATIVE_STAGE_CONTROL | NATIVE_STAGE_EVALUATION)) ||
                 ((sampler.stages & NATIVE_STAGE_GEOMETRY) && !package.geometry_shader.source) ||
+                ((sampler.stages & NATIVE_STAGE_CONTROL) && !package.control_shader.source) ||
+                ((sampler.stages & NATIVE_STAGE_EVALUATION) && !package.evaluation_shader.source) ||
                 sampler.binding == package.uniform_binding)
                 return false;
             for (size_t j = 0; j < package.uniform_count; ++j)

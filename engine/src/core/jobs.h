@@ -80,6 +80,10 @@ int  jobs_help(void);
 // thread, and return once all of them are done.
 void jobs_parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain);
 
+// Like jobs_parallel_for, but while joining runs only its own helpers. The callback must not
+// depend on unrelated jobs (including MAIN jobs) completing; otherwise the join can deadlock.
+void jobs_parallel_for_independent(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain);
+
 // Render thread, once per frame: run queued JOB_LANE_MAIN jobs until the queue is empty or
 // `budget_ms` has elapsed (<= 0 means no limit). Returns how many ran.
 int  jobs_main_drain(double budget_ms);

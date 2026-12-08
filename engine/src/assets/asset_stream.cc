@@ -3,6 +3,11 @@
 // on-demand re-decode of an embedded map the texture cache gave back (asset_reload_image).
 
 #include "asset_internal.hh"
+#include <mutex>
+
+namespace {
+std::mutex image_source_mutex;
+}
 
 namespace mare::assets {
 
@@ -28,7 +33,8 @@ unsigned char *AssetRegistry::asset_read_bin(const char *path, size_t *n) {
 
 void AssetRegistry::asset_stage_upload(void *p) {   // MAIN lane: one LOD per job so the frame's upload budget can split them
     asset_upload_arg_t *u = (asset_upload_arg_t *)p;
-    if (u->a->state == ASSET_LOADED && u->lod < u->a->nlods) {
+    if (u->a->upload_generation == u->generation &&
+        u->a->state == ASSET_LOADED && u->lod < u->a->nlods) {
         u->a->lod[u->lod].queued = 0;
         if (!u->a->lod[u->lod].gpu && upload_hook) upload_hook(u->a, u->lod);
     }
@@ -48,7 +54,7 @@ void AssetRegistry::upload_lod(asset_t *a, int lod) {
     }
     if (a->lod[lod].gpu || a->lod[lod].queued || !upload_hook) return;
     a->lod[lod].queued = 1;
-    asset_upload_arg_t *u = (asset_upload_arg_t *)malloc(sizeof *u); u->a = a; u->lod = lod;
+    asset_upload_arg_t *u = (asset_upload_arg_t *)malloc(sizeof *u); u->a = a; u->lod = lod; u->generation = a->upload_generation;
     jobs_submit(JOB_LANE_MAIN, cb_stage_upload, u, 0);
 }
 
@@ -94,7 +100,11 @@ void AssetRegistry::asset_stage_commit(void *p) {   // MAIN lane: publish the re
     a->cpu_bytes = t->cpu_bytes; memcpy(a->error, t->error, sizeof a->error);
     memcpy(a->sec, t->sec, sizeof a->sec); memcpy(a->sec_x0, t->sec_x0, sizeof a->sec_x0); memcpy(a->sec_x1, t->sec_x1, sizeof a->sec_x1); a->sec_ok = t->sec_ok;
     memcpy(a->deck_y, t->deck_y, sizeof a->deck_y);
-    memcpy(a->img_src, t->img_src, sizeof a->img_src); a->img_src_index = t->img_src_index;   // 0.23.7 (478): where the embedded map came from   // 0.22.40: the measured half-breadth table
+    {
+        std::lock_guard<std::mutex> lock(image_source_mutex);
+        memcpy(a->img_src, t->img_src, sizeof a->img_src);
+        a->img_src_index = t->img_src_index;
+    }
     a->albedo = t->albedo; a->normal = t->normal; a->desc.uv_tex = t->desc.uv_tex;   // 0.23.2: the kept images, and whether the LODs carry UVs
     a->load_ms = (diag_now() - j->t0) * 1000; a->loaded_at = diag_now(); a->stage = 0;
     if (j->ok) {
@@ -225,6 +235,7 @@ void asset_images_free(asset_t *a) {
 
 void AssetRegistry::unload(asset_t *a) {   // CPU data only: GPU meshes are owned and reclaimed by the renderer
     while (a->state == ASSET_LOADING || a->reload_lod) jobs_help();
+    ++a->upload_generation;
     asset_images_free(a);
     for (int i = 0; i < ASSET_MAX_LODS; ++i) { free(a->lod[i].verts); free(a->lod[i].idx); }
     memset(a->lod, 0, sizeof a->lod);
@@ -254,18 +265,28 @@ void AssetRegistry::unload_all(void) { for (int i = 0; i < nassets; ++i) unload(
 } // namespace mare::assets
 
 // 0.23.7 (todo 478): the embedded map again, from the file it was decoded from at load.
-unsigned char *asset_reload_image(const asset_t *a, int which, int *w, int *h) {
+int asset_image_source_snapshot(const asset_t *a, asset_image_source_t *source) {
+    if (!a || !source) return 0;
+    std::lock_guard<std::mutex> lock(image_source_mutex);
+    if (!a->img_src[0] || a->img_src_index < 0) return 0;
+    memcpy(source->path, a->img_src, sizeof source->path);
+    source->path[sizeof source->path - 1] = 0;
+    source->image_index = a->img_src_index;
+    return 1;
+}
+
+unsigned char *asset_reload_image_from_source(const asset_image_source_t *source, int which, int *w, int *h) {
     if (w) *w = 0; if (h) *h = 0;
-    if (!a || !a->img_src[0] || a->img_src_index < 0) return NULL;
+    if (!source || !source->path[0] || source->image_index < 0 || (which != 0 && which != 1)) return NULL;
 #ifdef ASSET_NO_STB
     (void)which; return NULL;
 #else
     gltf_model_t m; memset(&m, 0, sizeof m);
-    if (!gltf_load_file(a->img_src, &m)) { LOG_WARN("asset", "'%s': cannot re-read %s for its map", a->desc.name, a->img_src); gltf_free(&m); return NULL; }
+    if (!gltf_load_file(source->path, &m)) { LOG_WARN("asset", "cannot re-read %s for its map", source->path); gltf_free(&m); return NULL; }
     unsigned char *out = NULL;
-    if (a->img_src_index < m.nimages && m.images[a->img_src_index].data) {
+    if (source->image_index < m.nimages && m.images[source->image_index].data) {
         asset_image_t alb = {}; int n = 0;
-        alb.px = stbi_load_from_memory(m.images[a->img_src_index].data, (int)m.images[a->img_src_index].size, &alb.w, &alb.h, &n, 3);
+        alb.px = stbi_load_from_memory(m.images[source->image_index].data, (int)m.images[source->image_index].size, &alb.w, &alb.h, &n, 3);
         if (alb.px && which == 1) {
             asset_image_t nm = {}; mare::assets::asset_normal_from_albedo(&alb, &nm, 2.0f);
             stbi_image_free(alb.px); alb = nm;
@@ -275,4 +296,13 @@ unsigned char *asset_reload_image(const asset_t *a, int which, int *w, int *h) {
     gltf_free(&m);
     return out;
 #endif
+}
+
+unsigned char *asset_reload_image(const asset_t *a, int which, int *w, int *h) {
+    asset_image_source_t source = {};
+    if (!asset_image_source_snapshot(a, &source)) {
+        if (w) *w = 0; if (h) *h = 0;
+        return NULL;
+    }
+    return asset_reload_image_from_source(&source, which, w, h);
 }

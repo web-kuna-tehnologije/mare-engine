@@ -42,6 +42,22 @@ int vulkan_sky_wait_failure_probe(); // diagnostic injection
 int vulkan_transfer_wait_failure_probe(int mode); // diagnostic injection: readback 0, initial upload 1, update 2
 int dx12_shadow_sampler_probe();      // 1 passed, 0 failed, -1 unavailable
 int dx12_geometry_probe();
+int vulkan_geometry_allocation_failure_probe();
+int dx12_geometry_allocation_failure_probe();
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+int vulkan_test_arm_geometry_allocation_failure(int countdown);
+int dx12_test_arm_geometry_allocation_failure(int countdown);
+int vulkan_test_arm_texture_allocation_failure(int stage);
+int dx12_test_arm_texture_allocation_failure(int stage);
+#endif
+int gl_backbuffer_capture_read(int width, int height, unsigned char *, size_t); // test probe before swap
+int vulkan_backbuffer_capture_record(); // experimental test probe, before presentation
+int vulkan_backbuffer_capture_read(unsigned char *, size_t);
+int vulkan_backbuffer_submit_failure_probe();
+int vulkan_backbuffer_wait_failure_probe();
+int dx12_backbuffer_capture_record(); // experimental test probe, before presentation
+int dx12_backbuffer_capture_read(unsigned char *, size_t); // after a successfully submitted frame
+int dx12_backbuffer_wait_failure_probe(); // simulated device removal during probe read
 int dx12_geometry_signal_failure_probe();
 int dx12_present_failure_probe();     // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int dx12_device_removed_failure_probe(); // simulated fence removal and reason reporting

@@ -29,7 +29,7 @@ typedef unsigned job_counter_t; typedef void (*job_fn)(void *); typedef void (*j
 enum { JOB_LANE_WORKER, JOB_LANE_DECODE, JOB_LANE_IO, JOB_LANE_MAIN };
 static void jobs_submit(int lane, job_fn fn, void *arg, job_counter_t c) { (void)lane; (void)c; fn(arg); }
 static int  jobs_help(void) { return 0; }
-static void jobs_parallel_for(int lane, job_range_fn fn, void *arg, int count, int grain) { (void)lane; if (grain < 1) grain = 1; for (int b = 0; b < count; b += grain) fn(arg, b, b + grain > count ? count : b + grain, 0); }
+static void jobs_parallel_for_independent(int lane, job_range_fn fn, void *arg, int count, int grain) { (void)lane; if (grain < 1) grain = 1; for (int b = 0; b < count; b += grain) fn(arg, b, b + grain > count ? count : b + grain, 0); }
 #endif
 #if !defined(ASSET_NO_STB) && !defined(STBI_INCLUDE_STB_IMAGE_H)
 #include "../../../ext/ext-image/ext-image/3rd/stb_image.h"   // declarations only unless the includer asked for the implementation
@@ -48,7 +48,7 @@ typedef struct matres_t { float color[3], rough, metal, slot; int bake_tex, imag
 
 typedef struct texpass_t { texbake_t *tex; } texpass_t;
 
-typedef struct asset_upload_arg_t { asset_t *a; int lod; } asset_upload_arg_t;
+typedef struct asset_upload_arg_t { asset_t *a; int lod; unsigned long long generation; } asset_upload_arg_t;
 
 namespace mare::assets { class AssetRegistry; }
 

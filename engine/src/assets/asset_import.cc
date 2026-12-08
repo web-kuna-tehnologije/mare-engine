@@ -162,7 +162,7 @@ void AssetRegistry::asset_tex_prepass(asset_t *a, gltf_model_t *models, const in
     // baked path (the LODs below then write colours, not UVs)
     if (d->uv_tex == 2 && *ntex == 0) a->desc.uv_tex = 0;
     texpass_t tp = { tex };
-    jobs_parallel_for(JOB_LANE_DECODE, asset_tex_decode_range, &tp, *ntex, 1);
+    jobs_parallel_for_independent(JOB_LANE_DECODE, asset_tex_decode_range, &tp, *ntex, 1);
 }
 
 // 0.23.2: a tangent-space normal map from a base-colour image. Height is luminance, the

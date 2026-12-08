@@ -190,6 +190,7 @@ public:
     void set_sim_day(float day) { logger_.set_sim_day(day); }
     void frame_end() { profiler_.frame_end(logger_.sim_day(), run_start_); }
     const char *run_log_path() const { return run_sink_.path(); }
+    int flush_run_log() { FILE *file = run_sink_.file(); return file && fflush(file) == 0; }
     double run_start() const { return run_start_; }
 
     // crash/interrupt handlers write straight to the raw files before the process dies

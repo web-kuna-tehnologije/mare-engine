@@ -121,6 +121,7 @@ typedef struct asset_t {
     double load_ms;
     double loaded_at;                     // diag_now() when it reached ASSET_LOADED (the trim's clock)
     int    stage;                         // while LOADING, which lane holds it: 1 IO read, 2 DECODE build, 3 MAIN commit pending (dashboard only, written by the stage that finishes)
+    unsigned long long upload_generation; // invalidates queued upload jobs when this asset is unloaded
     int    reload_lod;                    // 1 + a trimmed LOD being restored; coarse GPU meshes remain drawable
     unsigned reload_failed;               // failed restore bits; do not retry every frame until unload
     int    tex_handle[3];                 // albedo, normal, optional packed surface; zero = not requested
@@ -198,6 +199,13 @@ float    asset_section_halfw(const asset_t *a, float tx, float ty);   // 0.22.40
 // 0.23.7 (todo 478): decode an embedded map again from the asset's own file - which 0 the
 // albedo, 1 the derived normal map. Returns malloc'd RGB8 pixels (free()) or NULL. Synchronous:
 // it re-reads and re-parses one GLB, for the rare map the texture cache gave back and is asked for again.
+typedef struct asset_image_source_t {
+    char path[ASSET_PATH];
+    int image_index;
+} asset_image_source_t;
+// Snapshot is synchronized with streaming commits; the copy is safe to use on a decode worker.
+int      asset_image_source_snapshot(const asset_t *a, asset_image_source_t *source);
+unsigned char *asset_reload_image_from_source(const asset_image_source_t *source, int which, int *w, int *h);
 unsigned char *asset_reload_image(const asset_t *a, int which, int *w, int *h);
 float    asset_section_slice(const asset_t *a, float tx, float ty);   // 0.23.6: the exact slice, no fallback - 0 outside the hull at that height (decks)
 int      asset_section_deck(const asset_t *a, float tx, float *y);    // measured weather deck, retained after CPU upload/free

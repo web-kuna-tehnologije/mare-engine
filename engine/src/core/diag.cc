@@ -329,6 +329,7 @@ extern "C" {
 
 void diag_init(const diag_config_t *cfg) { Diagnostics::instance().init(cfg); }
 void diag_shutdown(void) { Diagnostics::instance().shutdown(); }
+int diag_flush_run_log(void) { return Diagnostics::instance().flush_run_log(); }
 void diag_set_sim_day(float day) { Diagnostics::instance().set_sim_day(day); }
 double diag_now(void) { return mare::core::monotonic_now(); }
 const char *diag_run_log_path(void) { return Diagnostics::instance().run_log_path(); }

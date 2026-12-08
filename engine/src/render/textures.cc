@@ -47,6 +47,8 @@ private:
                                                 // one loses it for good, so we never do
         texture_source_fn source; void *source_user;   // 0.23.7 (478): pixels that can be produced again
         int    regenerated;                     // times the source brought it back
+        int    gpu_retryable;
+        unsigned gpu_failed_frame;
     } texstream_t;
     // Streaming jobs retain entry pointers while the render thread registers more maps.
     std::deque<texstream_t> texs; int ntexs = 0;
@@ -55,6 +57,10 @@ private:
     unsigned frame_ = 1;         // the frame counter the LRU orders by
     int    evictions_ = 0;
     int    stuck_said_ = 0;
+    bool   eviction_failed_ = false;
+    unsigned eviction_failed_frame_ = 0;
+    bool   eviction_pending_ = false;
+    unsigned eviction_retry_frame_ = 0;
 public:
     // 0.23.7: set by texture_shutdown(). A stream still in flight when the program leaves (the
     // budget keeps evicted textures re-streaming, so there nearly always is one) frees its
@@ -113,6 +119,13 @@ public:
     // (a path) or waits for its owner to upload it again (pixels), which is why the entry
     // stays and only the GPU object goes.
     void evict_to_budget(const texstream_t *keep) {
+        if (eviction_failed_ && frame_ - eviction_failed_frame_ < 60u) return;
+        if (vram_bytes_ <= budget()) {
+            eviction_failed_ = false;
+            eviction_pending_ = false;
+            stuck_said_ = 0;
+            return;
+        }
         int freed = 0;
         while (vram_bytes_ > budget()) {
             int victim = -1;
@@ -129,6 +142,7 @@ public:
                 if (t->last_frame < oldest) { oldest = t->last_frame; victim = i; }
             }
             if (victim < 0) {
+                if (eviction_failed_) eviction_failed_frame_ = frame_;
                 if (!stuck_said_) {
                     stuck_said_ = 1;
                     size_t pinned = 0;
@@ -142,6 +156,14 @@ public:
             }
             texstream_t *t = &texs[victim];
             rhi_texture_destroy(&t->tex);
+            if (t->tex.id) {
+                if (!eviction_failed_)
+                    LOG_ERROR("gfx", "texture %s: GPU eviction failed; retaining handle and accounting", t->path);
+                eviction_failed_ = true;
+                eviction_failed_frame_ = frame_;
+                break;
+            }
+            eviction_failed_ = false;
             vram_bytes_ -= t->gpu_bytes;
             t->gpu_bytes = 0; t->evicted = 1; t->state = TEX_EVICTED;
             ++evictions_; ++freed;
@@ -151,6 +173,9 @@ public:
             LOG_INFO("gfx", "texture cache over budget (%.0f MB): %d evicted, %.0f MB resident, %d entries",
                      budget() / (1024.0 * 1024.0), freed, vram_bytes_ / (1024.0 * 1024.0), ntexs);
         }
+        eviction_pending_ = vram_bytes_ > budget();
+        if (!eviction_pending_) stuck_said_ = 0;
+        eviction_retry_frame_ = frame_;
     }
     int    budget_warned = 0;
 };
@@ -167,11 +192,21 @@ void Textures::tex_stage_upload(void *p) {     // MAIN
     if (t->px) {
         t->tex = rhi_texture_make(t->w, t->h, t->fmt, t->filter, t->wrap, t->px);
         stbi_image_free(t->px); t->px = NULL;
-        t->state = TEX_READY;
-        mare::engine::render::textures().note_resident(t);
-        LOG_INFO("gfx", "texture %s: %dx%d resident after %.0f ms", t->path, t->w, t->h, (diag_now() - t->t0) * 1000);
+        if (t->tex.id) {
+            t->gpu_retryable = 0;
+            t->state = TEX_READY;
+            mare::engine::render::textures().note_resident(t);
+            LOG_INFO("gfx", "texture %s: %dx%d resident after %.0f ms", t->path, t->w, t->h, (diag_now() - t->t0) * 1000);
+        } else {
+            t->state = TEX_FAILED;
+            t->gpu_retryable = t->reloadable;
+            t->gpu_failed_frame = mare::engine::render::textures().frame_;
+            LOG_ERROR("gfx", "texture %s: GPU upload failed", t->path);
+        }
     } else {
         t->state = TEX_FAILED;
+        t->gpu_retryable = 0;
+        t->gpu_failed_frame = mare::engine::render::textures().frame_;
         LOG_WARN("gfx", "texture %s: not loaded (%s)", t->path, t->bytes ? "decode failed" : "cannot read");
         free(t->bytes); t->bytes = NULL;
     }
@@ -226,7 +261,25 @@ int Textures::request(const char *path, rhi_format_t fmt, rhi_filter_t filter, r
 }
 int Textures::from_pixels(const char *key, int w, int h, const unsigned char *rgb, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap,
                           texture_source_fn source, void *user) {
-    for (int i = 0; i < ntexs; ++i) if (!strcmp(texs[i].path, key)) return i;
+    for (int i = 0; i < ntexs; ++i) if (!strcmp(texs[i].path, key)) {
+        texstream_t *t = &texs[i];
+        if (t->state == TEX_FAILED && !closing_ && rgb && w == t->w && h == t->h &&
+            fmt == t->fmt && filter == t->filter && wrap == t->wrap &&
+            frame_ - t->gpu_failed_frame >= 60u) {
+            t->tex = rhi_texture_make(w, h, fmt, filter, wrap, rgb);
+            if (t->tex.id) {
+                t->gpu_retryable = 0;
+                t->state = TEX_READY;
+                note_resident(t);
+                LOG_INFO("gfx", "texture %s: GPU upload retry from retained pixels succeeded", key);
+            } else {
+                t->gpu_retryable = t->reloadable;
+                t->gpu_failed_frame = frame_;
+                LOG_ERROR("gfx", "texture %s: GPU upload retry from retained pixels failed", key);
+            }
+        }
+        return i;
+    }
     if (!rgb || w <= 0 || h <= 0) return -1;
     texs.emplace_back();
     texstream_t *t = &texs.back();
@@ -236,14 +289,26 @@ int Textures::from_pixels(const char *key, int w, int h, const unsigned char *rg
     t->reloadable = source != nullptr;       // the caller's pixels; without a source we cannot get them back
     t->source = source; t->source_user = user;
     t->tex = rhi_texture_make(w, h, fmt, filter, wrap, rgb);
-    t->state = TEX_READY;
-    note_resident(t);
-    LOG_INFO("gfx", "texture %s: %dx%d resident from memory", key, w, h);
+    if (t->tex.id) {
+        t->state = TEX_READY;
+        note_resident(t);
+        LOG_INFO("gfx", "texture %s: %dx%d resident from memory", key, w, h);
+    } else {
+        t->state = TEX_FAILED;
+        t->gpu_retryable = t->reloadable;
+        t->gpu_failed_frame = frame_;
+        LOG_ERROR("gfx", "texture %s: GPU upload failed", key);
+    }
     return ntexs++;
 }
 const rhi_texture_t *Textures::get(int handle) {
     if (handle < 0 || handle >= ntexs) return NULL;
     texstream_t *t = &texs[handle];
+    if (t->state == TEX_FAILED && t->gpu_retryable && !closing_ &&
+        frame_ - t->gpu_failed_frame >= 60u) {
+        t->gpu_retryable = 0;
+        t->state = TEX_EVICTED;
+    }
     if (t->state == TEX_EVICTED && t->reloadable && t->source) {        // 0.23.7 (478): pixels its owner can produce again
         t->state = TEX_LOADING; t->evicted = 0; t->t0 = diag_now();
         jobs_submit(JOB_LANE_DECODE, tex_stage_source, t, 0);
@@ -261,10 +326,23 @@ void texture_cache_close(void) {
     Textures &c = textures();
     c.closing_.store(true, std::memory_order_release);
 }
-void Textures::frame_begin() { ++frame_; budget_warned = 0; }
+void Textures::frame_begin() {
+    ++frame_; budget_warned = 0;
+    if (eviction_pending_ && frame_ - eviction_retry_frame_ >= 60u) evict_to_budget(nullptr);
+}
 size_t Textures::vram() const { return vram_bytes_; }
 int Textures::evictions() const { return evictions_; }
-void Textures::set_budget(size_t b) { budget_ = b; }
+void Textures::set_budget(size_t b) {
+    budget_ = b;
+    if (vram_bytes_ > budget()) {
+        if (!eviction_pending_) eviction_retry_frame_ = frame_ - 60u;
+        eviction_pending_ = true;
+    } else {
+        eviction_pending_ = false;
+        eviction_failed_ = false;
+        stuck_said_ = 0;
+    }
+}
 
 int Textures::state(int handle) { return handle < 0 || handle >= ntexs ? TEX_FAILED : texs[handle].state; }
 int Textures::count() { return ntexs; }

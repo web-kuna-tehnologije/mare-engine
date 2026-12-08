@@ -19,6 +19,7 @@
 #include "rhi_backends.h"
 #include "anisotropy.hh"
 #include "native_geometry_layout.hh"
+#include "native_geometry_failure_probe.hh"
 #include "texture_pixels.hh"
 
 #include <cstring>
@@ -144,7 +145,17 @@ public:
             vkFreeMemory(device_, sky.uniform_memory, nullptr);
         }
         failed_sky_probes_.clear();
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+        free_geometry_buffer(probe_backbuffer_);
+        probe_backbuffer_submitted_ = false;
+#endif
         collect_retired_targets();
+#ifdef MARE_EXPERIMENTAL_NATIVE_UI
+        for (auto &entry : cached_native_draws_)
+            for (NativeDrawResources &draw : entry.second) free_native_draw(draw);
+        cached_native_draws_.clear();
+        cached_native_draw_count_ = cached_native_draw_bytes_ = 0;
+#endif
         for (auto &entry : offscreen_targets_) free_target(entry.second);
         offscreen_targets_.clear();
         active_target_ = 0;
@@ -189,11 +200,18 @@ public:
         geometry_stats_ = {};
         anisotropy_ = anisotropy_max_ = 1.f;
         geometry_shader_enabled_ = false;
+        tessellation_shader_enabled_ = false;
     }
 
     int sky_offscreen(const float *ubo40, int w, int h, unsigned char *rgba) override;
     rhi_frame_result_t frame_begin(int w, int h, float r, float g, float b) override;
     rhi_frame_result_t frame_end() override;
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    int backbuffer_capture_record();
+    int backbuffer_capture_read(unsigned char *, size_t);
+    int backbuffer_submit_failure_probe();
+    int backbuffer_wait_failure_probe();
+#endif
     rhi_geometry_t geometry_make(const rhi_layout_t *, const void *, int, const unsigned *, int) override;
     void geometry_free(rhi_geometry_t *) override;
     void geometry_update(rhi_geometry_t *, const void *, int) override;
@@ -249,6 +267,19 @@ public:
     void frame_stats_reset() override { geometry_stats_ = {}; }
     rhi_stats_t frame_stats() override { return geometry_stats_; }
     int render_selftest_passed() const { return render_ok_; }
+    int geometry_allocation_failure_probe();
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+    int test_arm_geometry_allocation_failure(int countdown) {
+        if (!native_ready_ || countdown < 1 || inject_geometry_allocation_countdown_) return 0;
+        inject_geometry_allocation_countdown_ = countdown;
+        return 1;
+    }
+    int test_arm_texture_allocation_failure(int stage) {
+        if (!native_ready_ || stage < 1 || stage > 2 || inject_texture_allocation_failure_) return 0;
+        inject_texture_allocation_failure_ = stage;
+        return 1;
+    }
+#endif
     int shadow_sampler_probe();
     int viewport_probe(bool inject_present_failure = false);
     int resource_idle_failure_probe(int mode);
@@ -288,6 +319,7 @@ public:
 private:
     int ready_ = 0, attempted_ = 0, transfer_ok_ = 0, render_ok_ = 0, native_ready_ = 0;
     bool geometry_shader_enabled_ = false;
+    bool tessellation_shader_enabled_ = false;
     char why_[160] = "not initialised";
     char native_why_[160] = "native HWND/HINSTANCE not supplied";
     char adapter_[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = "";
@@ -332,6 +364,13 @@ private:
         void *mapped = nullptr;
         size_t bytes = 0;
     };
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    GeometryBuffer probe_backbuffer_;
+    VkFormat probe_backbuffer_format_ = VK_FORMAT_UNDEFINED;
+    uint32_t probe_backbuffer_width_ = 0, probe_backbuffer_height_ = 0;
+    bool probe_backbuffer_enabled_ = false, probe_backbuffer_submitted_ = false;
+    bool inject_probe_submit_failure_ = false, inject_probe_wait_failure_ = false;
+#endif
     struct Geometry {
         GeometryBuffer vertices, indices, instances;
         int vertex_stride = 0, instance_stride = 0, instance_capacity = 0, instance_count = 0;
@@ -351,8 +390,10 @@ private:
         NativeUniformState uniforms;
         int origin_mask_location = -1, framebuffer_height_location = -1;
         bool depth_test = false, depth_write = false;
+        bool cache_draws = false;
         rhi_blend_t blend = RHI_BLEND_NONE;
         VkShaderModule vertex = VK_NULL_HANDLE, geometry = VK_NULL_HANDLE;
+        VkShaderModule control = VK_NULL_HANDLE, evaluation = VK_NULL_HANDLE;
         VkShaderModule fragment = VK_NULL_HANDLE, flipped_fragment = VK_NULL_HANDLE;
         VkShaderModule depth_fragment = VK_NULL_HANDLE, flipped_depth_fragment = VK_NULL_HANDLE;
         VkDescriptorSetLayout descriptor_layout = VK_NULL_HANDLE;
@@ -362,10 +403,19 @@ private:
     struct NativeDrawResources {
         GeometryBuffer uniforms;
         VkDescriptorPool descriptors = VK_NULL_HANDLE;
+        uint32_t sampler_count = 0;
+        bool cacheable = false;
     };
     std::unordered_map<unsigned, NativePipeline> native_pipelines_;
     std::vector<NativePipeline> retired_native_pipelines_;
     std::vector<NativeDrawResources> retired_native_draws_;
+    std::unordered_map<uint64_t, std::vector<NativeDrawResources>> cached_native_draws_;
+    size_t cached_native_draw_count_ = 0, cached_native_draw_bytes_ = 0;
+    static constexpr size_t native_draw_cache_max_count_ = 2048;
+    static constexpr size_t native_draw_cache_max_bytes_ = 8 * 1024 * 1024;
+    static uint64_t native_draw_key(size_t uniform_bytes, uint32_t sampler_count) {
+        return (uint64_t(uniform_bytes) << 32) | sampler_count;
+    }
     unsigned next_native_pipeline_ = 1, bound_native_pipeline_ = 0;
     unsigned bound_native_textures_[32] = {};
     bool native_pipeline_mode_ = false;
@@ -462,6 +512,10 @@ private:
     std::unordered_map<unsigned, Geometry> geometries_;
     unsigned next_geometry_ = 1;
     rhi_mem_t geometry_memory_ = {};
+    int inject_geometry_allocation_countdown_ = 0;
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+    int inject_texture_allocation_failure_ = 0;
+#endif
     rhi_stats_t geometry_stats_ = {};
     PFN_vkGetInstanceProcAddr gipa_ = nullptr;
     PFN_vkGetDeviceProcAddr   gdpa_ = nullptr;
@@ -501,7 +555,7 @@ private:
     VKFN(vkCmdBlitImage); VKFN(vkCmdClearColorImage); VKFN(vkCmdClearDepthStencilImage);
     VKFN(vkQueueSubmit); VKFN(vkCreateFence); VKFN(vkDestroyFence); VKFN(vkWaitForFences);
     VKFN(vkCreateDescriptorSetLayout); VKFN(vkDestroyDescriptorSetLayout);
-    VKFN(vkCreateDescriptorPool); VKFN(vkDestroyDescriptorPool);
+    VKFN(vkCreateDescriptorPool); VKFN(vkDestroyDescriptorPool); VKFN(vkResetDescriptorPool);
     VKFN(vkAllocateDescriptorSets); VKFN(vkUpdateDescriptorSets); VKFN(vkCmdBindDescriptorSets);
     VKFN(vkCreateSwapchainKHR); VKFN(vkDestroySwapchainKHR); VKFN(vkGetSwapchainImagesKHR);
     VKFN(vkAcquireNextImageKHR); VKFN(vkQueuePresentKHR);
@@ -590,6 +644,10 @@ void VulkanDevice::free_render_test(FailedRenderTest &test) {
 
 bool VulkanDevice::make_geometry_buffer(GeometryBuffer &out, size_t bytes,
                                         VkBufferUsageFlags usage, const void *data) {
+    if (inject_geometry_allocation_countdown_ > 0 && --inject_geometry_allocation_countdown_ == 0) {
+        LOG_ERROR("rhi", "vulkan: injected geometry buffer allocation failure");
+        return false;
+    }
     if (!device_ || !bytes || !vkCreateBuffer || !vkGetBufferMemoryRequirements ||
         !vkAllocateMemory || !vkBindBufferMemory || !vkMapMemory || !vkUnmapMemory ||
         !vkDestroyBuffer || !vkFreeMemory) {
@@ -675,7 +733,17 @@ void VulkanDevice::free_target(OffscreenTarget &target) {
 
 void VulkanDevice::collect_retired_targets() {
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
-    for (NativeDrawResources &draw : retired_native_draws_) free_native_draw(draw);
+    // Called only after frame-fence completion or a successful/device-lost shutdown wait.
+    for (NativeDrawResources &draw : retired_native_draws_) {
+        if (draw.cacheable && cached_native_draw_count_ < native_draw_cache_max_count_ &&
+            draw.uniforms.bytes <= native_draw_cache_max_bytes_ - cached_native_draw_bytes_) {
+            cached_native_draws_[native_draw_key(draw.uniforms.bytes, draw.sampler_count)].push_back(draw);
+            ++cached_native_draw_count_;
+            cached_native_draw_bytes_ += draw.uniforms.bytes;
+        } else {
+            free_native_draw(draw);
+        }
+    }
     retired_native_draws_.clear();
     for (NativePipeline &pipeline : retired_native_pipelines_) free_native_pipeline(pipeline);
     retired_native_pipelines_.clear();
@@ -1351,6 +1419,13 @@ rhi_texture_t VulkanDevice::texture_make(int w, int h, rhi_format_t format, rhi_
 rhi_texture_t VulkanDevice::make_texture(int w, int h, rhi_format_t format, rhi_filter_t filter,
                                          rhi_wrap_t wrap, const void *data, bool target, bool shadow,
                                          bool snapshot_uninitialized) {
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+    if (inject_texture_allocation_failure_ == 1) {
+        inject_texture_allocation_failure_ = 0;
+        LOG_ERROR("rhi", "vulkan: injected texture allocation failure");
+        return {};
+    }
+#endif
     if (!ready_ || w <= 0 || h <= 0 ||
         (size_t)w > std::numeric_limits<size_t>::max() / 8 / (size_t)h ||
         !next_texture_ || !vkCreateSampler || !vkDestroySampler || !vkCmdPipelineBarrier ||
@@ -1468,6 +1543,14 @@ rhi_texture_t VulkanDevice::make_texture(int w, int h, rhi_format_t format, rhi_
         free_texture(texture);
         return {};
     }
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+    if (inject_texture_allocation_failure_ == 2) {
+        inject_texture_allocation_failure_ = 0;
+        LOG_ERROR("rhi", "vulkan: injected texture allocation failure after image and memory creation");
+        free_texture(texture);
+        return {};
+    }
+#endif
     VkImageViewCreateInfo view = {};
     view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     view.image = texture.image;
@@ -1872,6 +1955,11 @@ int VulkanDevice::texture_mip_readback(const rhi_texture_t *handle, unsigned lev
     return transfer_texture(it->second, 0, 0, w, h, nullptr, output, false, level) ? 1 : 0;
 }
 
+int VulkanDevice::geometry_allocation_failure_probe() {
+    if (!native_ready_ || frame_open_) return -1;
+    return mare::engine::rhi::geometry_allocation_failure_probe(*this, inject_geometry_allocation_countdown_);
+}
+
 rhi_geometry_t VulkanDevice::geometry_make(const rhi_layout_t *layout, const void *verts, int nverts,
                                           const unsigned *indices, int nindices) {
     NativeGeometryLayout saved_layout;
@@ -2003,6 +2091,8 @@ void VulkanDevice::free_native_pipeline(NativePipeline &pipeline) {
     if (pipeline.descriptor_layout) vkDestroyDescriptorSetLayout(device_, pipeline.descriptor_layout, nullptr);
     if (pipeline.vertex) vkDestroyShaderModule(device_, pipeline.vertex, nullptr);
     if (pipeline.geometry) vkDestroyShaderModule(device_, pipeline.geometry, nullptr);
+    if (pipeline.control) vkDestroyShaderModule(device_, pipeline.control, nullptr);
+    if (pipeline.evaluation) vkDestroyShaderModule(device_, pipeline.evaluation, nullptr);
     if (pipeline.fragment) vkDestroyShaderModule(device_, pipeline.fragment, nullptr);
     if (pipeline.flipped_fragment) vkDestroyShaderModule(device_, pipeline.flipped_fragment, nullptr);
     if (pipeline.depth_fragment) vkDestroyShaderModule(device_, pipeline.depth_fragment, nullptr);
@@ -2019,16 +2109,23 @@ void VulkanDevice::free_native_draw(NativeDrawResources &draw) {
 rhi_pipeline_t VulkanDevice::pipeline_make(const rhi_pipeline_desc_t *desc) {
     const NativeShaderPackage *package = find_native_shader_package(
         native_ui_packages, sizeof(native_ui_packages) / sizeof(native_ui_packages[0]), desc);
+    bool cache_draws = false;
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
-    if (!package)
+    if (!package) {
         package = find_native_shader_package(
             native_game_packages, sizeof(native_game_packages) / sizeof(native_game_packages[0]), desc);
+        cache_draws = package != nullptr;
+    }
 #endif
     if (!package) return UnsupportedDevice::pipeline_make(desc);
     NativePipeline pipeline;
     if (!native_ready_ || !next_native_pipeline_ || (frame_open_ && !native_pipeline_mode_) ||
         desc->blend != package->blend ||
-        (desc->lines != 0) != package->lines || desc->patch_verts ||
+        (desc->lines != 0) != package->lines ||
+        (package->patch_vertices &&
+         (!tessellation_shader_enabled_ || package->patch_vertices > (int)limits_.maxTessellationPatchSize ||
+          !package->control_shader.spirv || !package->control_shader.spirv_bytes ||
+          !package->evaluation_shader.spirv || !package->evaluation_shader.spirv_bytes)) ||
         (package->geometry_shader.source &&
          (!geometry_shader_enabled_ || !package->geometry_shader.spirv || !package->geometry_shader.spirv_bytes)) ||
         !copy_native_geometry_layout(desc->layout, pipeline.geometry_layout) ||
@@ -2059,6 +2156,7 @@ rhi_pipeline_t VulkanDevice::pipeline_make(const rhi_pipeline_desc_t *desc) {
         return {};
     }
     pipeline.package = package;
+    pipeline.cache_draws = cache_draws;
     pipeline.depth_test = desc->depth_test != 0;
     pipeline.depth_write = desc->depth_write != 0;
     pipeline.blend = desc->blend;
@@ -2071,6 +2169,16 @@ rhi_pipeline_t VulkanDevice::pipeline_make(const rhi_pipeline_desc_t *desc) {
         shader.codeSize = package->geometry_shader.spirv_bytes;
         shader.pCode = package->geometry_shader.spirv;
         status = vkCreateShaderModule(device_, &shader, nullptr, &pipeline.geometry);
+    }
+    if (status == VK_SUCCESS && package->patch_vertices) {
+        shader.codeSize = package->control_shader.spirv_bytes;
+        shader.pCode = package->control_shader.spirv;
+        status = vkCreateShaderModule(device_, &shader, nullptr, &pipeline.control);
+        if (status == VK_SUCCESS) {
+            shader.codeSize = package->evaluation_shader.spirv_bytes;
+            shader.pCode = package->evaluation_shader.spirv;
+            status = vkCreateShaderModule(device_, &shader, nullptr, &pipeline.evaluation);
+        }
     }
     if (status == VK_SUCCESS) {
         shader.codeSize = package->fragment_spirv_bytes;
@@ -2099,6 +2207,8 @@ rhi_pipeline_t VulkanDevice::pipeline_make(const rhi_pipeline_desc_t *desc) {
     bindings[0].stageFlags =
         (package->uniform_stages & NATIVE_STAGE_VERTEX ? VK_SHADER_STAGE_VERTEX_BIT : 0) |
         (package->uniform_stages & NATIVE_STAGE_GEOMETRY ? VK_SHADER_STAGE_GEOMETRY_BIT : 0) |
+        (package->uniform_stages & NATIVE_STAGE_CONTROL ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT : 0) |
+        (package->uniform_stages & NATIVE_STAGE_EVALUATION ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : 0) |
         (package->uniform_stages & NATIVE_STAGE_FRAGMENT ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
     for (size_t i = 0; i < package->sampler_count; ++i) {
         bindings[i + 1].binding = package->samplers[i].binding;
@@ -2107,6 +2217,8 @@ rhi_pipeline_t VulkanDevice::pipeline_make(const rhi_pipeline_desc_t *desc) {
         bindings[i + 1].stageFlags =
             (package->samplers[i].stages & NATIVE_STAGE_VERTEX ? VK_SHADER_STAGE_VERTEX_BIT : 0) |
             (package->samplers[i].stages & NATIVE_STAGE_GEOMETRY ? VK_SHADER_STAGE_GEOMETRY_BIT : 0) |
+            (package->samplers[i].stages & NATIVE_STAGE_CONTROL ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT : 0) |
+            (package->samplers[i].stages & NATIVE_STAGE_EVALUATION ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : 0) |
             (package->samplers[i].stages & NATIVE_STAGE_FRAGMENT ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
     }
     VkDescriptorSetLayoutCreateInfo descriptor = {};
@@ -2137,6 +2249,7 @@ rhi_pipeline_t VulkanDevice::pipeline_make(const rhi_pipeline_desc_t *desc) {
     result.depth_test = desc->depth_test;
     result.depth_write = desc->depth_write;
     result.lines = desc->lines;
+    result.patches = desc->patch_verts;
     for (int i = 0; desc->uniforms && desc->uniforms[i] && i < 24; ++i) {
         result.names[i] = desc->uniforms[i];
         result.locs[i] = native_pipelines_.at(id).uniforms.location(desc->uniforms[i]);
@@ -2167,7 +2280,8 @@ void VulkanDevice::pipeline_destroy(rhi_pipeline_t *handle) {
 void VulkanDevice::pipeline_bind(const rhi_pipeline_t *handle) {
     auto it = handle ? native_pipelines_.find(handle->id) : native_pipelines_.end();
     if (!native_ready_ || it == native_pipelines_.end() ||
-        (handle->lines != 0) != it->second.package->lines || handle->patches ||
+        (handle->lines != 0) != it->second.package->lines ||
+        handle->patches != it->second.package->patch_vertices ||
         (handle->blend != RHI_BLEND_NONE && handle->blend != RHI_BLEND_ALPHA && handle->blend != RHI_BLEND_MAX)) {
         bound_native_pipeline_ = 0;
         LOG_ERROR("rhi", "vulkan: invalid or unsupported native pipeline bind");
@@ -2269,10 +2383,18 @@ VkPipeline VulkanDevice::native_pipeline_variant(NativePipeline &pipeline, VkRen
         attributes.push_back({(uint32_t)i, (uint32_t)attribute.buffer,
                               formats[attribute.components], (uint32_t)attribute.offset});
     }
-    VkPipelineShaderStageCreateInfo stages[3] = {};
+    VkPipelineShaderStageCreateInfo stages[5] = {};
     for (auto &stage : stages) stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = pipeline.vertex; stages[0].pName = "main";
     unsigned stage_count = 1;
+    if (pipeline.control) {
+        stages[stage_count].stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+        stages[stage_count].module = pipeline.control;
+        stages[stage_count++].pName = "main";
+        stages[stage_count].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+        stages[stage_count].module = pipeline.evaluation;
+        stages[stage_count++].pName = "main";
+    }
     if (pipeline.geometry) {
         stages[stage_count].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
         stages[stage_count].module = pipeline.geometry;
@@ -2290,8 +2412,12 @@ VkPipeline VulkanDevice::native_pipeline_variant(NativePipeline &pipeline, VkRen
     vertex.pVertexAttributeDescriptions = attributes.data();
     VkPipelineInputAssemblyStateCreateInfo assembly = {};
     assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    assembly.topology = pipeline.package->lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+    assembly.topology = pipeline.package->patch_vertices ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST :
+                       pipeline.package->lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
                                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineTessellationStateCreateInfo tessellation = {};
+    tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+    tessellation.patchControlPoints = (uint32_t)pipeline.package->patch_vertices;
     VkPipelineViewportStateCreateInfo viewport_state = {};
     viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     viewport_state.viewportCount = viewport_state.scissorCount = 1;
@@ -2332,6 +2458,7 @@ VkPipeline VulkanDevice::native_pipeline_variant(NativePipeline &pipeline, VkRen
     info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     info.stageCount = stage_count; info.pStages = stages;
     info.pVertexInputState = &vertex; info.pInputAssemblyState = &assembly;
+    info.pTessellationState = pipeline.package->patch_vertices ? &tessellation : nullptr;
     info.pViewportState = &viewport_state; info.pRasterizationState = &raster;
     info.pMultisampleState = &multisample; info.pDepthStencilState = &depth_state;
     info.pColorBlendState = &colors; info.pDynamicState = &dynamic;
@@ -2350,6 +2477,13 @@ VkPipeline VulkanDevice::native_pipeline_variant(NativePipeline &pipeline, VkRen
 }
 
 void VulkanDevice::draw(rhi_geometry_t *handle, int ninstances) {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    if (probe_backbuffer_.buffer && frame_open_) {
+        LOG_ERROR("rhi", "vulkan: cannot draw after recording a backbuffer probe");
+        record_backend_error();
+        return;
+    }
+#endif
     auto pipeline_it = native_pipelines_.find(bound_native_pipeline_);
     auto geometry_it = handle ? geometries_.find(handle->vao) : geometries_.end();
     const bool uses_instances = geometry_it != geometries_.end() &&
@@ -2405,6 +2539,11 @@ void VulkanDevice::draw(rhi_geometry_t *handle, int ninstances) {
                  !(pipeline.package->vertex_origin_mask & (1u << i))) reason = "unsupported vertex texture origin";
         else if ((pipeline.package->samplers[i].stages & NATIVE_STAGE_GEOMETRY) && it->second.framebuffer_origin)
             reason = "unsupported geometry texture origin";
+        else if ((pipeline.package->samplers[i].stages & NATIVE_STAGE_CONTROL) && it->second.framebuffer_origin)
+            reason = "unsupported control texture origin";
+        else if ((pipeline.package->samplers[i].stages & NATIVE_STAGE_EVALUATION) && it->second.framebuffer_origin &&
+                 !(pipeline.package->evaluation_origin_mask & (1u << i)))
+            reason = "unsupported evaluation texture origin";
         else if (target && (target->handle.color.id == id || target->handle.depth.id == id))
             reason = "active attachment feedback";
         if (reason) {
@@ -2435,19 +2574,32 @@ void VulkanDevice::draw(rhi_geometry_t *handle, int ninstances) {
     VkPipeline native = native_pipeline_variant(pipeline, pass, color, depth, framebuffer_origin);
     if (!native) return;
     NativeDrawResources draw_resources;
-    if (!make_geometry_buffer(draw_resources.uniforms, pipeline.package->uniform_bytes,
-                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr)) {
-        record_backend_error();
-        return;
+    const uint32_t sampler_count = (uint32_t)pipeline.package->sampler_count;
+    const uint64_t cache_key = native_draw_key(pipeline.package->uniform_bytes, sampler_count);
+    auto cached = pipeline.cache_draws ? cached_native_draws_.find(cache_key) : cached_native_draws_.end();
+    VkResult status = VK_SUCCESS;
+    if (cached != cached_native_draws_.end() && !cached->second.empty()) {
+        draw_resources = cached->second.back();
+        cached->second.pop_back();
+        --cached_native_draw_count_;
+        cached_native_draw_bytes_ -= draw_resources.uniforms.bytes;
+        status = vkResetDescriptorPool(device_, draw_resources.descriptors, 0);
+    } else {
+        draw_resources.sampler_count = sampler_count;
+        draw_resources.cacheable = pipeline.cache_draws;
+        if (!make_geometry_buffer(draw_resources.uniforms, pipeline.package->uniform_bytes,
+                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr)) {
+            record_backend_error();
+            return;
+        }
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampler_count}};
+        VkDescriptorPoolCreateInfo pool = {};
+        pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pool.maxSets = 1; pool.poolSizeCount = sampler_count ? 2 : 1; pool.pPoolSizes = sizes;
+        status = vkCreateDescriptorPool(device_, &pool, nullptr, &draw_resources.descriptors);
     }
     std::memcpy(draw_resources.uniforms.mapped, pipeline.uniforms.data(), pipeline.package->uniform_bytes);
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-                                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                     (uint32_t)pipeline.package->sampler_count}};
-    VkDescriptorPoolCreateInfo pool = {};
-    pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool.maxSets = 1; pool.poolSizeCount = pipeline.package->sampler_count ? 2 : 1; pool.pPoolSizes = sizes;
-    VkResult status = vkCreateDescriptorPool(device_, &pool, nullptr, &draw_resources.descriptors);
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo alloc = {};
     alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -2626,6 +2778,8 @@ void VulkanDevice::bring_up() {
     enabled_features.geometryShader = supported_features.geometryShader &&
         !(geometry_option && !std::atoi(geometry_option));
     geometry_shader_enabled_ = enabled_features.geometryShader == VK_TRUE;
+    enabled_features.tessellationShader = supported_features.tessellationShader;
+    tessellation_shader_enabled_ = enabled_features.tessellationShader == VK_TRUE;
 #endif
     anisotropy_max_ = enabled_features.samplerAnisotropy ? std::max(1.f, limits_.maxSamplerAnisotropy) : 1.f;
     if (!parse_anisotropy(std::getenv("MARE_ANISO"), anisotropy_max_, anisotropy_)) {
@@ -2680,7 +2834,7 @@ void VulkanDevice::bring_up() {
     LOAD_D(vkQueueSubmit); LOAD_D(vkCreateFence); LOAD_D(vkDestroyFence); LOAD_D(vkWaitForFences);
     // descriptors, for the ported sky pass (its uniforms live in one UBO)
     LOAD_D(vkCreateDescriptorSetLayout); LOAD_D(vkDestroyDescriptorSetLayout);
-    LOAD_D(vkCreateDescriptorPool); LOAD_D(vkDestroyDescriptorPool);
+    LOAD_D(vkCreateDescriptorPool); LOAD_D(vkDestroyDescriptorPool); LOAD_D(vkResetDescriptorPool);
     LOAD_D(vkAllocateDescriptorSets); LOAD_D(vkUpdateDescriptorSets); LOAD_D(vkCmdBindDescriptorSets);
     if (surface_) {
         LOAD_D(vkCreateSwapchainKHR); LOAD_D(vkDestroySwapchainKHR); LOAD_D(vkGetSwapchainImagesKHR);
@@ -2700,6 +2854,13 @@ void VulkanDevice::bring_up() {
 }
 
 rhi_frame_result_t VulkanDevice::frame_begin(int w, int h, float r, float g, float b) {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    if (probe_backbuffer_.buffer) {
+        LOG_ERROR("rhi", "vulkan: backbuffer probe must be read before beginning another frame");
+        record_backend_error();
+        return RHI_FRAME_ERROR;
+    }
+#endif
     if (frame_open_) {
         LOG_ERROR("rhi", "vulkan: frame_begin called before frame_end");
         record_backend_error();
@@ -2922,11 +3083,18 @@ int VulkanDevice::shutdown_wait_failure_probe() {
     const size_t sky_before = failed_sky_probes_.size();
     const size_t retired_before = retired_textures_.size();
     const VkDevice device = device_;
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    const VkBuffer backbuffer = probe_backbuffer_.buffer;
+    const bool submitted = probe_backbuffer_submitted_;
+#endif
     const PFN_vkDeviceWaitIdle original = vkDeviceWaitIdle;
     vkDeviceWaitIdle = reject_device_wait;
     shutdown();
     vkDeviceWaitIdle = original;
     if (device_ != device || !attempted_ || ready_ || native_ready_ ||
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+        probe_backbuffer_.buffer != backbuffer || probe_backbuffer_submitted_ != submitted ||
+#endif
         !std::strstr(info(), "shutdown device wait failed (-1)") ||
         failed_transfers_.size() != failed_before || failed_shadow_probes_.size() != shadows_before ||
         failed_transfer_tests_.size() != tests_before ||
@@ -3264,11 +3432,28 @@ void VulkanDevice::create_native_swapchain() {
     sci.imageExtent = extent;
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+#if defined(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES) && defined(MARE_TEST_NATIVE_GAME_INTEGRATION)
+    const char *probe_option = std::getenv("MARE_TEST_NATIVE_COMPARE_VULKAN_BACKBUFFER");
+    probe_backbuffer_enabled_ = probe_option && !std::strcmp(probe_option, "1");
+    if (probe_backbuffer_enabled_) {
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+            (chosen.format != VK_FORMAT_B8G8R8A8_UNORM && chosen.format != VK_FORMAT_R8G8B8A8_UNORM)) {
+            snprintf(native_why_, sizeof native_why_, "surface does not support requested backbuffer probe");
+            record_backend_error();
+            LOG_ERROR("rhi", "vulkan: %s", native_why_);
+            return;
+        }
+        sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+#endif
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     sci.clipped = VK_TRUE;
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    if (probe_backbuffer_enabled_) sci.clipped = VK_FALSE;
+#endif
     if (vkCreateSwapchainKHR(device_, &sci, nullptr, &swapchain_) != VK_SUCCESS) {
         snprintf(native_why_, sizeof native_why_, "vkCreateSwapchainKHR failed");
         return;
@@ -3321,13 +3506,19 @@ void VulkanDevice::create_native_swapchain() {
         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sub.colorAttachmentCount = 1;
         sub.pColorAttachments = &ref;
-        VkSubpassDependency dependency = {};
-        dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-        dependency.dstSubpass = 0;
-        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkSubpassDependency dependencies[2] = {};
+        dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        dependencies[0].dstSubpass = 0;
+        dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependencies[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dependencies[1].srcSubpass = 0;
+        dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependencies[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dependencies[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         VkRenderPassCreateInfo rpci = {};
         rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         rpci.attachmentCount = 1;
@@ -3335,7 +3526,10 @@ void VulkanDevice::create_native_swapchain() {
         rpci.subpassCount = 1;
         rpci.pSubpasses = &sub;
         rpci.dependencyCount = 1;
-        rpci.pDependencies = &dependency;
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+        if (probe_backbuffer_enabled_) rpci.dependencyCount = 2;
+#endif
+        rpci.pDependencies = dependencies;
         if (vkCreateRenderPass(device_, &rpci, nullptr, &swap_pass_) != VK_SUCCESS) {
             snprintf(native_why_, sizeof native_why_, "native pass renderpass creation failed");
             return;
@@ -3522,12 +3716,17 @@ void VulkanDevice::fail_native_frame(const char *message, VkResult result) {
 }
 
 void VulkanDevice::begin_native_frame(float r, float g, float b) {
+    const bool trace_frame = std::getenv("MARE_FRAME_TRACE") != nullptr;
+    const double fence_start = trace_frame ? diag_now() : 0.0;
     VkResult status = vkWaitForFences(device_, 1, &frame_fence_, VK_TRUE, UINT64_MAX);
+    if (trace_frame) metric_set(metric_id("rhi.frame_fence_ms"), (diag_now() - fence_start) * 1000.0);
     if (status != VK_SUCCESS) {
         fail_native_frame("frame fence wait failed", status);
         return;
     }
+    const double retire_start = trace_frame ? diag_now() : 0.0;
     collect_retired_targets();
+    if (trace_frame) metric_set(metric_id("rhi.frame_retire_ms"), (diag_now() - retire_start) * 1000.0);
     uint32_t image = 0;
     VkResult acquired = VK_ERROR_OUT_OF_DATE_KHR;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -3535,9 +3734,11 @@ void VulkanDevice::begin_native_frame(float r, float g, float b) {
             --inject_out_of_date_acquires_;
             acquired = VK_ERROR_OUT_OF_DATE_KHR;
         } else {
+            const double acquire_start = trace_frame ? diag_now() : 0.0;
             acquired = inject_acquire_device_lost_ ? VK_ERROR_DEVICE_LOST :
                 inject_acquire_failure_ ? VK_ERROR_OUT_OF_HOST_MEMORY :
                 vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, image_ready_, VK_NULL_HANDLE, &image);
+            if (trace_frame) metric_add(metric_id("rhi.frame_acquire_ms"), (diag_now() - acquire_start) * 1000.0);
         }
         if (acquired != VK_ERROR_OUT_OF_DATE_KHR) break;
         if (attempt == 1) {
@@ -3612,6 +3813,93 @@ void VulkanDevice::begin_native_frame(float r, float g, float b) {
     frame_suboptimal_ = acquired == VK_SUBOPTIMAL_KHR;
 }
 
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+int VulkanDevice::backbuffer_capture_record() {
+    if (!native_ready_ || !frame_open_ || active_target_ || !probe_backbuffer_enabled_ ||
+        probe_backbuffer_.buffer || frame_image_ >= swap_images_.size() ||
+        !swap_extent_.width || !swap_extent_.height ||
+        (size_t)swap_extent_.width > std::numeric_limits<size_t>::max() / 4 / swap_extent_.height ||
+        (swap_format_ != VK_FORMAT_B8G8R8A8_UNORM && swap_format_ != VK_FORMAT_R8G8B8A8_UNORM)) {
+        LOG_ERROR("rhi", "vulkan: backbuffer probe requires an enabled open frame with the backbuffer bound");
+        record_backend_error();
+        return 0;
+    }
+    const size_t bytes = (size_t)swap_extent_.width * swap_extent_.height * 4;
+    if (!make_geometry_buffer(probe_backbuffer_, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr)) {
+        LOG_ERROR("rhi", "vulkan: could not allocate backbuffer probe");
+        record_backend_error();
+        return 0;
+    }
+    probe_backbuffer_width_ = swap_extent_.width;
+    probe_backbuffer_height_ = swap_extent_.height;
+    probe_backbuffer_format_ = swap_format_;
+    probe_backbuffer_submitted_ = false;
+    return 1;
+}
+
+int VulkanDevice::backbuffer_capture_read(unsigned char *output, size_t bytes) {
+    if (!ready_ || frame_open_ || !probe_backbuffer_.buffer || !probe_backbuffer_submitted_ ||
+        !probe_backbuffer_.mapped || !output || bytes < probe_backbuffer_.bytes) {
+        LOG_ERROR("rhi", "vulkan: invalid or unsubmitted backbuffer probe read");
+        record_backend_error();
+        return 0;
+    }
+    const VkResult status = inject_probe_wait_failure_ ? VK_ERROR_OUT_OF_HOST_MEMORY :
+        vkWaitForFences(device_, 1, &frame_fence_, VK_TRUE, UINT64_MAX);
+    if (status != VK_SUCCESS) {
+        fail_native_frame("backbuffer probe fence wait failed", status);
+        return 0;
+    }
+    const auto *pixels = static_cast<const unsigned char *>(probe_backbuffer_.mapped);
+    if (probe_backbuffer_format_ == VK_FORMAT_B8G8R8A8_UNORM) {
+        for (size_t i = 0; i < probe_backbuffer_.bytes; i += 4) {
+            output[i] = pixels[i + 2];
+            output[i + 1] = pixels[i + 1];
+            output[i + 2] = pixels[i];
+            output[i + 3] = pixels[i + 3];
+        }
+    } else std::memcpy(output, pixels, probe_backbuffer_.bytes);
+    free_geometry_buffer(probe_backbuffer_);
+    probe_backbuffer_submitted_ = false;
+    return 1;
+}
+
+int VulkanDevice::backbuffer_submit_failure_probe() {
+    if (!native_ready_ || !frame_open_ || !probe_backbuffer_.buffer || probe_backbuffer_submitted_) {
+        LOG_ERROR("rhi", "vulkan: submission failure probe requires a recorded backbuffer capture");
+        return -1;
+    }
+    const VkBuffer buffer = probe_backbuffer_.buffer;
+    inject_probe_submit_failure_ = true;
+    const rhi_frame_result_t result = frame_end();
+    inject_probe_submit_failure_ = false;
+    if (result != RHI_FRAME_ERROR || frame_open_ || native_ready_ || probe_backbuffer_.buffer != buffer ||
+        probe_backbuffer_submitted_) {
+        LOG_ERROR("rhi", "vulkan: failed backbuffer submission did not retain the capture");
+        return 0;
+    }
+    return 1;
+}
+
+int VulkanDevice::backbuffer_wait_failure_probe() {
+    if (!native_ready_ || frame_open_ || !probe_backbuffer_.buffer || !probe_backbuffer_submitted_) {
+        LOG_ERROR("rhi", "vulkan: wait failure probe requires a submitted backbuffer capture");
+        return -1;
+    }
+    const VkBuffer buffer = probe_backbuffer_.buffer;
+    std::vector<unsigned char> output(probe_backbuffer_.bytes, 17);
+    inject_probe_wait_failure_ = true;
+    const int result = backbuffer_capture_read(output.data(), output.size());
+    inject_probe_wait_failure_ = false;
+    if (result || native_ready_ || probe_backbuffer_.buffer != buffer || !probe_backbuffer_submitted_ ||
+        !std::all_of(output.begin(), output.end(), [](unsigned char p) { return p == 17; })) {
+        LOG_ERROR("rhi", "vulkan: failed backbuffer wait did not retain the capture and output");
+        return 0;
+    }
+    return 1;
+}
+#endif
+
 rhi_frame_result_t VulkanDevice::frame_end() {
     if (!frame_open_) {
         LOG_ERROR("rhi", "vulkan: frame_end called without an open frame");
@@ -3621,6 +3909,40 @@ rhi_frame_result_t VulkanDevice::frame_end() {
     frame_open_ = false;
     const uint32_t image = frame_image_;
     vkCmdEndRenderPass(swap_command_);
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    if (probe_backbuffer_.buffer) {
+        VkImageMemoryBarrier barrier = {};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = swap_images_[image];
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barrier.srcAccessMask = 0;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(swap_command_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        VkBufferImageCopy copy = {};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {probe_backbuffer_width_, probe_backbuffer_height_, 1};
+        vkCmdCopyImageToBuffer(swap_command_, swap_images_[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               probe_backbuffer_.buffer, 1, &copy);
+        VkBufferMemoryBarrier host = {};
+        host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host.buffer = probe_backbuffer_.buffer;
+        host.size = VK_WHOLE_SIZE;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.dstAccessMask = 0;
+        vkCmdPipelineBarrier(swap_command_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, nullptr, 1, &host, 1, &barrier);
+    }
+#endif
     VkResult status = vkEndCommandBuffer(swap_command_);
     if (status != VK_SUCCESS) {
         fail_native_frame("frame command end failed", status);
@@ -3641,11 +3963,19 @@ rhi_frame_result_t VulkanDevice::frame_end() {
     submit.pCommandBuffers = &swap_command_;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &render_ready_[image];
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    status = inject_probe_submit_failure_ ? VK_ERROR_OUT_OF_HOST_MEMORY :
+        vkQueueSubmit(queue_, 1, &submit, frame_fence_);
+#else
     status = vkQueueSubmit(queue_, 1, &submit, frame_fence_);
+#endif
     if (status != VK_SUCCESS) {
         fail_native_frame("frame queue submit failed", status);
         return RHI_FRAME_ERROR;
     }
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    if (probe_backbuffer_.buffer) probe_backbuffer_submitted_ = true;
+#endif
     swap_image_initialized_[image] = true;
     VkPresentInfoKHR present = {};
     present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -4506,6 +4836,17 @@ int VulkanDevice::sky_wait_failure_probe() {
 }
 
 Device &vulkan_device() { static VulkanDevice d; return d; }
+int vulkan_geometry_allocation_failure_probe() {
+    return static_cast<VulkanDevice &>(vulkan_device()).geometry_allocation_failure_probe();
+}
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+int vulkan_test_arm_geometry_allocation_failure(int countdown) {
+    return static_cast<VulkanDevice &>(vulkan_device()).test_arm_geometry_allocation_failure(countdown);
+}
+int vulkan_test_arm_texture_allocation_failure(int stage) {
+    return static_cast<VulkanDevice &>(vulkan_device()).test_arm_texture_allocation_failure(stage);
+}
+#endif
 int vulkan_shadow_sampler_probe() {
     return static_cast<VulkanDevice &>(vulkan_device()).shadow_sampler_probe();
 }
@@ -4573,6 +4914,35 @@ int vulkan_render_selftest_passed() {
 unsigned long long vulkan_native_present_count() {
     return static_cast<VulkanDevice &>(vulkan_device()).native_present_count();
 }
+int vulkan_backbuffer_capture_record() {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    return static_cast<VulkanDevice &>(vulkan_device()).backbuffer_capture_record();
+#else
+    return -1;
+#endif
+}
+int vulkan_backbuffer_capture_read(unsigned char *output, size_t bytes) {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    return static_cast<VulkanDevice &>(vulkan_device()).backbuffer_capture_read(output, bytes);
+#else
+    (void)output; (void)bytes;
+    return -1;
+#endif
+}
+int vulkan_backbuffer_submit_failure_probe() {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    return static_cast<VulkanDevice &>(vulkan_device()).backbuffer_submit_failure_probe();
+#else
+    return -1;
+#endif
+}
+int vulkan_backbuffer_wait_failure_probe() {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    return static_cast<VulkanDevice &>(vulkan_device()).backbuffer_wait_failure_probe();
+#else
+    return -1;
+#endif
+}
 int vulkan_texture_readback(const rhi_texture_t *texture, unsigned char *output, size_t bytes) {
     return static_cast<VulkanDevice &>(vulkan_device()).texture_readback(texture, output, bytes);
 }
@@ -4597,6 +4967,11 @@ public:
 };
 
 Device &vulkan_device() { static VulkanDevice d; return d; }
+int vulkan_geometry_allocation_failure_probe() { return -1; }
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+int vulkan_test_arm_geometry_allocation_failure(int) { return 0; }
+int vulkan_test_arm_texture_allocation_failure(int) { return 0; }
+#endif
 int vulkan_shadow_sampler_probe() { return -1; }
 int vulkan_viewport_probe() { return -1; }
 int vulkan_viewport_failure_probe() { return -1; }
@@ -4618,6 +4993,10 @@ int vulkan_sky_wait_failure_probe() { return -1; }
 int vulkan_transfer_wait_failure_probe(int) { return -1; }
 int vulkan_render_selftest_passed() { return 0; }
 unsigned long long vulkan_native_present_count() { return 0; }
+int vulkan_backbuffer_capture_record() { return -1; }
+int vulkan_backbuffer_capture_read(unsigned char *, size_t) { return -1; }
+int vulkan_backbuffer_submit_failure_probe() { return -1; }
+int vulkan_backbuffer_wait_failure_probe() { return -1; }
 int vulkan_texture_readback(const rhi_texture_t *, unsigned char *, size_t) { return 0; }
 int vulkan_texture_mip_readback(const rhi_texture_t *, unsigned, unsigned char *, size_t) { return 0; }
 

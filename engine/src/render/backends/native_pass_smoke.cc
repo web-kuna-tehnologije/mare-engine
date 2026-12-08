@@ -45,6 +45,8 @@ static int texture_mip_readback(const char *backend, const rhi_texture_t *textur
 int main(int argc, char **argv) {
     const char *backend = argc > 1 ? argv[1] : "vulkan";
     const bool test_vk_window_lifecycle = std::strcmp(backend, "vulkan-window-lifecycle") == 0;
+    const bool test_vk_geometry_alloc = std::strcmp(backend, "vulkan-geometry-allocation-failure") == 0;
+    const bool test_dx12_geometry_alloc = std::strcmp(backend, "dx12-geometry-allocation-failure") == 0;
 #ifndef _WIN32
     if (test_vk_window_lifecycle) {
         std::fprintf(stderr, "Vulkan window lifecycle smoke mode requires Win32\n");
@@ -52,6 +54,8 @@ int main(int argc, char **argv) {
     }
 #endif
     if (test_vk_window_lifecycle) backend = "vulkan";
+    if (test_vk_geometry_alloc) backend = "vulkan";
+    if (test_dx12_geometry_alloc) backend = "dx12";
     const bool inject_signal_failure = std::strcmp(backend, "dx12-signal") == 0;
     const bool inject_transfer_failure = std::strcmp(backend, "dx12-transfer") == 0;
     const bool inject_mip_failure = std::strcmp(backend, "dx12-mip-failure") == 0;
@@ -112,6 +116,22 @@ int main(int argc, char **argv) {
     rhi_select(backend);
     rhi_set_native_window(window->native_window_handle(), window->native_instance_handle());
     rhi_init();
+
+    if (test_vk_geometry_alloc || test_dx12_geometry_alloc) {
+        const int probe = test_vk_geometry_alloc
+            ? mare::engine::rhi::vulkan_geometry_allocation_failure_probe()
+            : mare::engine::rhi::dx12_geometry_allocation_failure_probe();
+        rhi_shutdown();
+        const rhi_mem_t remaining = rhi_memory();
+        const int shutdown_errors = rhi_check_errors("geometry allocation probe shutdown");
+        if (probe != 1 || shutdown_errors || remaining.buffers || remaining.nbuffers) {
+            std::fprintf(stderr, "%s geometry allocation failure probe failed (%d), shutdown errors=%d, buffers=%d/%zu\n",
+                         backend, probe, shutdown_errors, remaining.nbuffers, remaining.buffers);
+            return 1;
+        }
+        std::printf("%s geometry allocation failures and retry passed\n", backend);
+        return 0;
+    }
 
     int result = 0;
     const char *info = rhi_info();

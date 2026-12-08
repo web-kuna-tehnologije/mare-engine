@@ -19,6 +19,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 const rhi_attr_t game_mesh_attrs[] = {
@@ -67,6 +74,74 @@ bool check(bool condition, const char *message) {
     if (!condition) std::fprintf(stderr, "%s\n", message);
     return condition;
 }
+
+#ifdef _WIN32
+bool test_dx12_backbuffer_resize(mare::platform::Window &window, int width, int height) {
+    HWND handle = static_cast<HWND>(window.native_window_handle());
+    RECT rect = {};
+    if (!check(handle && GetWindowRect(handle, &rect), "DX12 resize probe could not inspect its window"))
+        return false;
+    rhi_scissor_off();
+    if (!check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+               mare::engine::rhi::dx12_backbuffer_capture_record() == 1 &&
+               rhi_frame_end() == RHI_FRAME_READY, "DX12 resize probe could not capture initial frame"))
+        return false;
+    if (!check(SetWindowPos(handle, nullptr, 0, 0, rect.right - rect.left + 47,
+                            rect.bottom - rect.top + 31, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+               "DX12 resize probe could not resize its window"))
+        return false;
+    window.poll();
+    int resized_width = 0, resized_height = 0;
+    window.framebuffer_size(&resized_width, &resized_height);
+    if (!check(resized_width > 0 && resized_height > 0 &&
+               (resized_width != width || resized_height != height), "DX12 resize probe window did not change size"))
+        return false;
+    std::vector<unsigned char> original((size_t)width * height * 4);
+    if (!check(rhi_frame_begin(resized_width, resized_height, 0, 0, 0) == RHI_FRAME_ERROR &&
+               rhi_check_errors("expected resize with pending probe") == 1 &&
+               mare::engine::rhi::dx12_backbuffer_capture_read(original.data(), original.size()) == 1,
+               "DX12 resize bypassed the pending capture"))
+        return false;
+    if (!check(rhi_frame_begin(resized_width, resized_height, 0, 0, 0) == RHI_FRAME_READY &&
+               mare::engine::rhi::dx12_backbuffer_capture_record() == 1 &&
+               rhi_frame_end() == RHI_FRAME_READY, "DX12 resize probe could not capture resized frame"))
+        return false;
+    std::vector<unsigned char> resized((size_t)resized_width * resized_height * 4, 17);
+    if (!check(!mare::engine::rhi::dx12_backbuffer_capture_read(resized.data(), resized.size() - 1) &&
+               std::all_of(resized.begin(), resized.end(), [](unsigned char p) { return p == 17; }) &&
+               rhi_check_errors("expected short resized probe") == 1 &&
+               mare::engine::rhi::dx12_backbuffer_capture_read(resized.data(), resized.size()) == 1 &&
+               rhi_check_errors("after resized probe") == 0,
+               "DX12 resized capture dimensions or output were incorrect"))
+        return false;
+    for (size_t i = 3; i < resized.size(); i += 4)
+        if (!check(resized[i] == 255, "DX12 resized capture contains an incomplete row")) return false;
+    POINT point = {resized_width / 2, resized_height / 2};
+    if (!check(ClientToScreen(handle, &point), "DX12 occlusion probe could not locate its window")) return false;
+    HWND cover = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"STATIC", L"DX12 probe cover",
+                                 WS_POPUP | WS_VISIBLE, point.x - 8, point.y - 8, 16, 16,
+                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!check(cover != nullptr, "DX12 occlusion probe could not create its own cover")) return false;
+    const bool shown = SetWindowPos(cover, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != 0 &&
+                       UpdateWindow(cover) != 0;
+    RECT cover_rect = {};
+    const bool overlaps = IsWindowVisible(cover) && GetWindowRect(cover, &cover_rect) &&
+                          point.x >= cover_rect.left && point.x < cover_rect.right &&
+                          point.y >= cover_rect.top && point.y < cover_rect.bottom;
+    window.poll();
+    std::vector<unsigned char> occluded(resized.size());
+    const bool captured = shown && overlaps &&
+                          rhi_frame_begin(resized_width, resized_height, 0, 0, 0) == RHI_FRAME_READY &&
+                          mare::engine::rhi::dx12_backbuffer_capture_record() == 1 &&
+                          rhi_frame_end() == RHI_FRAME_READY &&
+                          mare::engine::rhi::dx12_backbuffer_capture_read(occluded.data(), occluded.size()) == 1;
+    const bool destroyed = DestroyWindow(cover) != 0;
+    return check(captured && destroyed && occluded == resized && rhi_check_errors("after occluded probe") == 0 &&
+                 (!std::getenv("MARE_DX12_DEBUG") || mare::engine::rhi::dx12_debug_errors() == 0),
+                 "DX12 resized or occluded capture differed or reported errors");
+}
+#endif
 
 bool save(const std::string &path, const std::vector<unsigned char> &pixels) {
     FILE *file = std::fopen(path.c_str(), "wb");
@@ -1238,6 +1313,25 @@ bool render_rope(const char *backend, const std::string &prefix, int window_w, i
             ok = check(read && bound == old_read && (GLuint)pack == buffer && alignment == 8 &&
                        length == 160 && rows == 3 && skip == 4,
                        "GL color readback failed to preserve framebuffer or pack state") && ok;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, outputs[0].fbo);
+            std::vector<unsigned char> backbuffer((size_t)window_w * window_h * 4, 17);
+            const bool short_read = mare::engine::rhi::gl_backbuffer_capture_read(
+                window_w, window_h, backbuffer.data(), backbuffer.size() - 1) != 0;
+            ok = check(!short_read &&
+                       std::all_of(backbuffer.begin(), backbuffer.end(), [](unsigned char p) { return p == 17; }),
+                       "GL short backbuffer probe did not preserve output") && ok;
+            const bool backbuffer_read = mare::engine::rhi::gl_backbuffer_capture_read(
+                window_w, window_h, backbuffer.data(), backbuffer.size()) == 1;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &bound);
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+            glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+            glGetIntegerv(GL_PACK_ROW_LENGTH, &length);
+            glGetIntegerv(GL_PACK_SKIP_ROWS, &rows);
+            glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip);
+            ok = check(backbuffer_read && (GLuint)bound == outputs[0].fbo && (GLuint)pack == buffer &&
+                       alignment == 8 && length == 160 && rows == 3 && skip == 4,
+                       "GL backbuffer probe failed to preserve framebuffer or pack state") && ok;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)old_read);
             glPixelStorei(GL_PACK_ALIGNMENT, old_alignment);
             glPixelStorei(GL_PACK_ROW_LENGTH, old_length);
             glPixelStorei(GL_PACK_SKIP_ROWS, old_rows);
@@ -1248,17 +1342,72 @@ bool render_rope(const char *backend, const std::string &prefix, int window_w, i
     }
     if (ok) {
         rhi_target_t orientation = rhi_target_make(2, 2, RHI_FMT_RGBA8, 0);
-        ok = check(orientation.fbo != 0, "orientation target creation failed") && ok;
+        rhi_target_t copied = rhi_target_make(2, 2, RHI_FMT_RGBA8, 0);
+        const bool dx12 = !std::strcmp(backend, "dx12");
+        const bool vulkan_probe = !std::strcmp(backend, "vulkan") &&
+            std::getenv("MARE_TEST_NATIVE_COMPARE_VULKAN_BACKBUFFER");
+        const bool capture_backbuffer = dx12 || vulkan_probe;
+        rhi_target_t presented_reference = capture_backbuffer ? rhi_target_make(window_w, window_h, RHI_FMT_RGBA8, 0) : rhi_target_t{};
+        const rhi_attr_t attrs[] = {{"a_pos", 0, 2, 0, 0}};
+        const rhi_layout_t layout = {attrs, 1, {2 * (int)sizeof(float), 0}};
+        const char *uniforms[] = {"u_src", nullptr};
+        rhi_pipeline_desc_t desc = {};
+        desc.vs = shader_source("common/fullscreen.vert");
+        desc.fs = shader_source("terrain/rgba_copy_probe.frag");
+        desc.layout = &layout; desc.uniforms = uniforms;
+        rhi_pipeline_t copy = rhi_pipeline_make(&desc);
+        const float vertices[] = {-1, -1, 3, -1, -1, 3};
+        rhi_geometry_t triangle = rhi_geometry_make(&layout, vertices, 3, nullptr, 0);
+        ok = check(orientation.fbo && copied.fbo && copy.id && triangle.vao && (!capture_backbuffer || presented_reference.fbo),
+                   "orientation copy resources could not be created") && ok;
         if (ok) {
             const bool begun = rhi_frame_begin(window_w, window_h, 0, 0, 0) == RHI_FRAME_READY;
             ok = check(begun, "orientation frame did not begin") && ok;
             if (begun) {
+                if (!std::strcmp(backend, "gl")) {
+                    std::array<unsigned char, 4> rejected = {17, 18, 19, 20};
+                    ok = check(!mare::engine::rhi::gl_backbuffer_capture_read(1, 1, rejected.data(), rejected.size()) &&
+                               rejected == std::array<unsigned char, 4>{17, 18, 19, 20},
+                               "GL in-frame backbuffer probe did not preserve output") && ok;
+                }
                 rhi_scissor_off();
                 rhi_target_begin(&orientation, 1, 0, 0);
                 rhi_scissor(0, 1, 2, 1);
                 rhi_target_begin(&orientation, 0, 1, 0);
                 rhi_scissor_off();
+                rhi_target_begin(&copied, 0, 0, 0);
+                rhi_pipeline_bind(&copy);
+                rhi_set_i1(rhi_uniform(&copy, "u_src"), 0);
+                rhi_texture_bind(0, &orientation.color);
+                rhi_draw(&triangle, 0);
+                if (capture_backbuffer) {
+                    rhi_target_begin(&presented_reference, 0, 0, 0);
+                    rhi_pipeline_bind(&copy);
+                    rhi_set_i1(rhi_uniform(&copy, "u_src"), 0);
+                    rhi_texture_bind(0, &orientation.color);
+                    rhi_draw(&triangle, 0);
+                }
                 rhi_backbuffer(window_w, window_h);
+                if (capture_backbuffer) {
+                    rhi_pipeline_bind(&copy);
+                    rhi_set_i1(rhi_uniform(&copy, "u_src"), 0);
+                    rhi_texture_bind(0, &orientation.color);
+                    rhi_draw(&triangle, 0);
+                    const int recorded = dx12 ? mare::engine::rhi::dx12_backbuffer_capture_record() :
+                                                mare::engine::rhi::vulkan_backbuffer_capture_record();
+                    ok = check(recorded == 1, "pre-present backbuffer probe could not be recorded") && ok;
+                    std::array<unsigned char, 4> rejected = {17, 17, 17, 17};
+                    const int in_frame = dx12 ? mare::engine::rhi::dx12_backbuffer_capture_read(rejected.data(), rejected.size()) :
+                                                mare::engine::rhi::vulkan_backbuffer_capture_read(rejected.data(), rejected.size());
+                    ok = check(!in_frame &&
+                               rejected == std::array<unsigned char, 4>{17, 17, 17, 17},
+                               "in-frame probe read was not rejected safely") && ok;
+                    ok = check(rhi_check_errors("expected in-frame probe rejection") == 1,
+                               "probe read rejection did not report an error") && ok;
+                    rhi_draw(&triangle, 0);
+                    ok = check(rhi_check_errors("expected post-probe draw rejection") == 1,
+                               "backend allowed a draw after recording the backbuffer probe") && ok;
+                }
                 ok = check(rhi_frame_end() == RHI_FRAME_READY &&
                            rhi_check_errors("orientation frame") == 0,
                            "orientation frame failed") && ok;
@@ -1272,8 +1421,39 @@ bool render_rope(const char *backend, const std::string &prefix, int window_w, i
             };
             ok = check(rhi_target_read_rgba8(&orientation, pixels.data(), pixels.size()) &&
                        pixels == expected, "RGBA8 target rows are not top-to-bottom") && ok;
+            ok = check(rhi_target_read_rgba8(&copied, pixels.data(), pixels.size()) &&
+                       pixels == expected, "fullscreen target copy changed row orientation or color") && ok;
+            if (capture_backbuffer) {
+                std::vector<unsigned char> backbuffer((size_t)window_w * window_h * 4, 17);
+                std::vector<unsigned char> reference(backbuffer.size());
+                ok = check(rhi_frame_begin(window_w, window_h, 0, 0, 0) == RHI_FRAME_ERROR &&
+                           rhi_check_errors("expected pending probe rejection") == 1,
+                           "backend allowed a new frame before its pending backbuffer probe was read") && ok;
+                const int short_read = dx12 ? mare::engine::rhi::dx12_backbuffer_capture_read(backbuffer.data(), backbuffer.size() - 1) :
+                                             mare::engine::rhi::vulkan_backbuffer_capture_read(backbuffer.data(), backbuffer.size() - 1);
+                ok = check(!short_read &&
+                           std::all_of(backbuffer.begin(), backbuffer.end(), [](unsigned char p) { return p == 17; }),
+                           "short backbuffer probe read was not rejected safely") && ok;
+                ok = check(rhi_check_errors("expected short probe rejection") == 1,
+                           "short probe rejection did not report an error") && ok;
+                const int read = dx12 ? mare::engine::rhi::dx12_backbuffer_capture_read(backbuffer.data(), backbuffer.size()) :
+                                       mare::engine::rhi::vulkan_backbuffer_capture_read(backbuffer.data(), backbuffer.size());
+                ok = check(read == 1 &&
+                           rhi_target_read_rgba8(&presented_reference, reference.data(), reference.size()) &&
+                           backbuffer == reference,
+                           "backbuffer differs from owned fullscreen-copy reference") && ok;
+                ok = check(rhi_frame_begin(window_w, window_h, 0, 0, 0) == RHI_FRAME_READY,
+                           "backend did not begin a frame after the probe was read") && ok;
+                if (ok)
+                    ok = check(rhi_frame_end() == RHI_FRAME_READY && rhi_check_errors("after backbuffer probe") == 0,
+                               "backend did not present normally after the backbuffer probe") && ok;
+            }
         }
         if (orientation.fbo) rhi_target_free(&orientation);
+        if (copied.fbo) rhi_target_free(&copied);
+        if (presented_reference.fbo) rhi_target_free(&presented_reference);
+        if (triangle.vao) rhi_geometry_free(&triangle);
+        if (copy.id) rhi_pipeline_destroy(&copy);
     }
     for (size_t mode = 0; mode < outputs.size() && ok; ++mode) {
         std::vector<unsigned char> color((size_t)width * height * 4);
@@ -1299,7 +1479,8 @@ bool render_rope(const char *backend, const std::string &prefix, int window_w, i
     return ok;
 }
 
-bool render_mesh_surface(const char *backend, const std::string &prefix, int window_w, int window_h) {
+bool render_mesh_surface(const char *backend, const std::string &prefix, int window_w, int window_h,
+                         bool tessellated_ground = false) {
     using namespace mare::engine::render;
     constexpr int width = 128, height = 128, texsize = 16, table_width = 420, table_height = 2;
     enum Mode : size_t {
@@ -1334,6 +1515,14 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
     desc.fs = shader_source("meshes/meshes.frag");
     desc.layout = &game_mesh_layout; desc.uniforms = uniforms; desc.depth_test = 1; desc.depth_write = 1;
     rhi_pipeline_t pipeline = rhi_pipeline_make(&desc);
+    rhi_pipeline_t ground_pipeline = {};
+    if (tessellated_ground) {
+        desc.vs = shader_source("meshes/ground_tess.vert");
+        desc.tcs = shader_source("meshes/ground.tesc");
+        desc.tes = shader_source("meshes/ground.tese");
+        desc.patch_verts = 3;
+        ground_pipeline = rhi_pipeline_make(&desc);
+    }
     float vertices[6][12] = {};
     const float corners[6][2] = {{-0.9f, -0.9f}, {0.9f, -0.9f}, {0.9f, 0.9f},
                                   {-0.9f, -0.9f}, {0.9f, 0.9f}, {-0.9f, 0.9f}};
@@ -1446,7 +1635,8 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
     rhi_texture_t heightmap = rhi_texture_make(1, 1, RHI_FMT_R32F, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, &deep);
     const unsigned char neutral[] = {128, 128, 255, 255};
     rhi_texture_t fallback = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, neutral);
-    bool ok = check(pipeline.id && geometry.vao && sail_front_geometry.vao && sail_back_geometry.vao &&
+    bool ok = check(pipeline.id && (!tessellated_ground || ground_pipeline.id) &&
+                    geometry.vao && sail_front_geometry.vao && sail_back_geometry.vao &&
                     ground_geometry.vao && depth.pipeline.id && depth.geometry.vao &&
                     shadow.fbo && inactive_shadow.fbo && table.id && table_target.fbo && heightmap.id && fallback.id &&
                     std::all_of(hull.begin(), hull.end(), [](const rhi_texture_t &t) { return t.id != 0; }) &&
@@ -1459,7 +1649,8 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
                        "mesh-surface frame did not begin");
     if (ok) {
         const float identity[] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-        const float ground_vp[] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.2f, 1};
+        const float ground_vp[] = {1, 0, 0, 0, 0, 0, tessellated_ground ? 1.f : 0.f, 0,
+                                  0, 1, 0, 0, 0, 0, 0.2f, 1};
         float waves[40] = {}, phases[10] = {};
         waves[0] = 1.f; waves[2] = 8.f; waves[3] = 1.f;
         phases[0] = -1.5707963f;
@@ -1467,9 +1658,11 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
         rhi_scissor(0, 0, 3 * width, height / 2);
         depth.draw();
         rhi_scissor_off();
+        rhi_pipeline_t &surface_pipeline = pipeline;
         for (size_t mode = 0; mode < outputs.size(); ++mode) {
             const bool is_sail = mode >= sail_front && mode <= sail_untextured;
             const bool is_ground = mode >= ground_cpu;
+            rhi_pipeline_t &pipeline = is_ground && tessellated_ground ? ground_pipeline : surface_pipeline;
             rhi_geometry_t *draw_geometry = is_ground ? &ground_geometry :
                 is_sail ? (mode == sail_back ? &sail_back_geometry : &sail_front_geometry) : &geometry;
             float instance[28] = {};
@@ -1482,6 +1675,7 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
             rhi_geometry_instances(draw_geometry, instance, 1);
             rhi_target_begin(&outputs[mode], 0.03f, 0.05f, 0.07f);
             rhi_pipeline_bind(&pipeline);
+            if (is_ground && tessellated_ground) rhi_set_f2(rhi_uniform(&pipeline, "u_tess"), 512, 7);
             rhi_set_mat4(rhi_uniform(&pipeline, "u_vp"), is_ground ? ground_vp : identity);
             rhi_set_f1(rhi_uniform(&pipeline, "u_time"), 0.f);
             rhi_set_f1(rhi_uniform(&pipeline, "u_wave_amp"), mode == wave ? 1.f : 0.f);
@@ -1561,8 +1755,9 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
             rhi_draw(draw_geometry, 1);
         }
         if (std::strcmp(backend, "gl")) {
+            rhi_pipeline_t &validation_pipeline = tessellated_ground ? ground_pipeline : pipeline;
             const rhi_texture_t invalid = {};
-            bind_mesh_surface_sampler(&pipeline, &invalid, 0.1f, &fallback);
+            bind_mesh_surface_sampler(&validation_pipeline, &invalid, 0.1f, &fallback);
             ok = check(rhi_check_errors("invalid active mesh texture") == 1,
                        "invalid active mesh texture was not reported") && ok;
             const int before = rhi_frame_stats().draws;
@@ -1570,7 +1765,7 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
             ok = check(rhi_check_errors("invalid active mesh draw") == 1 &&
                        rhi_frame_stats().draws == before,
                        "draw reused a stale texture after an invalid active bind") && ok;
-            bind_mesh_surface_sampler(&pipeline, nullptr, 0.f, &fallback);
+            bind_mesh_surface_sampler(&validation_pipeline, nullptr, 0.f, &fallback);
             rhi_draw(&ground_geometry, 1);
             ok = check(rhi_check_errors("mesh sampler recovery") == 0 &&
                        rhi_frame_stats().draws == before + 1,
@@ -1590,6 +1785,7 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
         rhi_geometry_free(&sail_front_geometry);
         rhi_geometry_free(&sail_back_geometry);
         rhi_geometry_free(&ground_geometry);
+        if (ground_pipeline.id) rhi_pipeline_destroy(&ground_pipeline);
         rhi_pipeline_destroy(&pipeline);
         depth.free();
         rhi_backbuffer(window_w, window_h);
@@ -1606,6 +1802,14 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
             std::memcpy(bytes.data(), depth_values.data(), bytes.size());
             ok = save(prefix + "-mesh-surface-" + names[i] + ".f32", bytes) && ok;
         }
+        if (tessellated_ground)
+            for (size_t i = ground_cpu; i < outputs.size(); ++i) {
+                std::vector<float> depth_values((size_t)width * height);
+                std::vector<unsigned char> bytes(depth_values.size() * sizeof(float));
+                rhi_read_depth(&outputs[i], depth_values.data());
+                std::memcpy(bytes.data(), depth_values.data(), bytes.size());
+                ok = save(prefix + "-mesh-surface-" + names[i] + ".f32", bytes) && ok;
+            }
     }
     if (shadow.fbo) rhi_target_free(&shadow);
     if (inactive_shadow.fbo) rhi_target_free(&inactive_shadow);
@@ -1621,6 +1825,7 @@ bool render_mesh_surface(const char *backend, const std::string &prefix, int win
     if (sail_front_geometry.vao) rhi_geometry_free(&sail_front_geometry);
     if (sail_back_geometry.vao) rhi_geometry_free(&sail_back_geometry);
     if (ground_geometry.vao) rhi_geometry_free(&ground_geometry);
+    if (ground_pipeline.id) rhi_pipeline_destroy(&ground_pipeline);
     if (pipeline.id) rhi_pipeline_destroy(&pipeline);
     depth.free();
     for (auto &target : outputs) if (target.fbo) rhi_target_free(&target);
@@ -1746,29 +1951,36 @@ bool render_shadow_caster(const char *backend, const std::string &prefix, int wi
 }
 
 bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipeline_t &copy,
-                       rhi_geometry_t &triangle, int window_w, int window_h) {
+                       rhi_geometry_t &triangle, int window_w, int window_h, bool tessellated = false) {
     using namespace mare::engine::render;
     constexpr int width = 128, height = 128, grid = 32, wake_size = 16;
     enum Mode : size_t {
         no_wake, wake_cpu, wake_target, wake_reslot, wake_reversed,
         surface_plain, surface_wake_cpu, surface_wake_target,
         refract_cpu, refract_target, refract_color_target, refract_depth_target,
-        world_cpu, world_target
+        world_cpu, world_target, displacement_off, displacement_on, displacement_missing, displacement_target
     };
     const char *names[] = {"no-wake", "wake-cpu", "wake-target", "wake-reslot", "wake-reversed",
                            "surface-plain", "surface-wake-cpu", "surface-wake-target", "refract-cpu", "refract-target",
-                           "refract-color-target", "refract-depth-target", "world-cpu", "world-target"};
+                           "refract-color-target", "refract-depth-target", "world-cpu", "world-target",
+                           "displacement-off", "displacement-on", "displacement-missing", "displacement-target"};
     const rhi_attr_t attrs[] = {{"a_pos", 0, 2, 0, 0}};
     const rhi_layout_t layout = {attrs, 1, {2 * (int)sizeof(float), 0}};
     const char *uniforms[] = {"u_vp", "u_center", "u_detail", "u_wake", "u_wake_rect",
                               "u_has_wake", "u_scene", "u_scene_depth", "u_refract", nullptr};
     rhi_pipeline_desc_t desc = {};
-    desc.vs = shader_source("sea/sea_detail.vert");
+    desc.vs = shader_source(tessellated ? "sea/sea_tess.vert" : "sea/sea_detail.vert");
     desc.fs = shader_source("sea/sea.frag");
+    if (tessellated) {
+        desc.tcs = shader_source("sea/sea.tesc");
+        desc.tes = shader_source("sea/sea.tese");
+        desc.patch_verts = 4;
+    }
     desc.layout = &layout; desc.uniforms = uniforms; desc.depth_test = 1; desc.depth_write = 1;
     desc.blend = RHI_BLEND_ALPHA;
     rhi_pipeline_t detail_pipeline = rhi_pipeline_make(&desc);
     desc.vs = shader_source("sea/sea.vert");
+    desc.tcs = nullptr; desc.tes = nullptr; desc.patch_verts = 0;
     rhi_pipeline_t world_pipeline = rhi_pipeline_make(&desc);
     std::vector<float> vertices;
     std::vector<unsigned> indices;
@@ -1785,6 +1997,18 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
         }
     rhi_geometry_t geometry = rhi_geometry_make(&layout, vertices.data(), (int)vertices.size() / 2,
                                                  indices.data(), (int)indices.size());
+    rhi_geometry_t patches = {};
+    if (tessellated) {
+        indices.clear();
+        for (int y = 0; y < grid; ++y)
+            for (int x = 0; x < grid; ++x) {
+                const unsigned a = (unsigned)(y * (grid + 1) + x), b = a + 1;
+                const unsigned c = a + grid + 1, d = c + 1;
+                indices.insert(indices.end(), {a, b, d, c});
+            }
+        patches = rhi_geometry_make(&layout, vertices.data(), (int)vertices.size() / 2,
+                                    indices.data(), (int)indices.size());
+    }
     std::vector<unsigned char> wake_data((size_t)wake_size * wake_size * 4);
     std::vector<unsigned char> reversed_data(wake_data.size());
     for (int y = 0; y < wake_size; ++y)
@@ -1836,7 +2060,8 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
     std::array<rhi_target_t, sizeof names / sizeof names[0]> outputs = {};
     for (auto &target : outputs) target = rhi_target_make(width, height, RHI_FMT_RGBA8, 1);
     rhi_target_t scratch = rhi_target_make(width, height, RHI_FMT_RGBA8, 1);
-    bool ok = check(detail_pipeline.id && world_pipeline.id && geometry.vao && wake.id && reversed.id && wake_map.fbo &&
+    bool ok = check(detail_pipeline.id && world_pipeline.id && geometry.vao && (!tessellated || patches.vao) &&
+                    wake.id && reversed.id && wake_map.fbo &&
                     scene.id && scene_depth.id && scene_map.fbo && depth_map.fbo && heightmap.id &&
                     world_height.id && world_height_map.fbo && fallback.id && shadow.fbo && scratch.fbo &&
                     std::all_of(outputs.begin(), outputs.end(), [](const rhi_target_t &t) { return t.fbo != 0; }),
@@ -1852,18 +2077,30 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
         const float ship[] = {0, 0, 0, 0};
         const float ship_length[] = {1.3f}, ship_beam[] = {0.8f};
         for (size_t mode = 0; mode < outputs.size(); ++mode) {
-            const bool world = mode >= world_cpu;
+            const bool world = mode == world_cpu || mode == world_target;
+            const bool displacement = mode >= displacement_off;
             rhi_pipeline_t &pipeline = world ? world_pipeline : detail_pipeline;
             const bool has_wake = (mode >= wake_cpu && mode <= wake_reversed) ||
                                   mode == surface_wake_cpu || mode == surface_wake_target;
             const bool refract = mode >= refract_cpu && mode <= refract_depth_target;
             rhi_target_begin(&outputs[mode], 0.07f, 0.10f, 0.15f);
             rhi_pipeline_bind(&pipeline);
+            if (tessellated && !world) {
+                rhi_set_f3(rhi_uniform(&pipeline, "u_origin"), 0, 0, 1);
+                rhi_set_f1(rhi_uniform(&pipeline, "u_patch"), 2.f / grid);
+                rhi_set_f2(rhi_uniform(&pipeline, "u_tess"), 512, 7);
+            }
             rhi_set_mat4(rhi_uniform(&pipeline, "u_vp"), projection);
             rhi_set_f3(rhi_uniform(&pipeline, "u_center"), 0, 0, 0);
             rhi_set_f3(rhi_uniform(&pipeline, "u_detail"), 1, 1, 2.f / grid);
-            rhi_set_f1(rhi_uniform(&pipeline, "u_wave_amp"), 0);
+            rhi_set_f1(rhi_uniform(&pipeline, "u_wave_amp"), displacement ? 1.f : 0.f);
             rhi_set_f1(rhi_uniform(&pipeline, "u_wave_scale"), 1);
+            rhi_set_f1(rhi_uniform(&pipeline, "u_fallback_disp"), mode == displacement_off ? 0.f : 1.f);
+            rhi_set_f1(rhi_uniform(&pipeline, "u_has_disp"),
+                       displacement && mode != displacement_missing &&
+                       (!tessellated || mode != displacement_off) ? 1.f : 0.f);
+            rhi_set_f2(rhi_uniform(&pipeline, "u_drift1"), 0.1f, 0.2f);
+            rhi_set_f2(rhi_uniform(&pipeline, "u_drift2"), 0.3f, 0.4f);
             rhi_set_f1(rhi_uniform(&pipeline, "u_local_depth"), world ? 0.f : mode >= surface_plain ? 0.4f : 2.f);
             rhi_set_f1(rhi_uniform(&pipeline, "u_shallow"), 1);
             rhi_set_f1(rhi_uniform(&pipeline, "u_time"), 1);
@@ -1894,12 +2131,14 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
             rhi_set_f1(rhi_uniform(&pipeline, "u_foam"), mode >= surface_plain ? 1.f : 0.f);
             rhi_set_f2(rhi_uniform(&pipeline, "u_zrange"), 0.1f, 100);
             rhi_set_f2(rhi_uniform(&pipeline, "u_scene_size"), width, height);
-            rhi_set_f1(rhi_uniform(&pipeline, "u_sea_debug"), mode < surface_plain || world ? 1.f : 0.f);
+            rhi_set_f1(rhi_uniform(&pipeline, "u_sea_debug"), mode < surface_plain || world || displacement ? 1.f : 0.f);
             rhi_set_i1(rhi_uniform(&pipeline, "u_hm"), 0);
             rhi_texture_bind(0, mode == world_target ? &world_height_map.color :
                                 world ? &world_height : &heightmap);
             rhi_set_i1(rhi_uniform(&pipeline, "u_waves"), 1); rhi_texture_bind(1, &fallback);
             rhi_set_i1(rhi_uniform(&pipeline, "u_albedo"), 2); rhi_texture_bind(2, &fallback);
+            rhi_set_i1(rhi_uniform(&pipeline, "u_disp"), 5);
+            rhi_texture_bind(5, mode == displacement_target ? &wake_map.color : displacement ? &wake : &fallback);
             bind_optional_sampler(&pipeline, "u_shadowmap", 3, false, nullptr, &shadow.depth);
             bind_sea_refraction_samplers(&pipeline, refract,
                 mode == refract_target || mode == refract_color_target ? &scene_map.color : &scene,
@@ -1917,7 +2156,7 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
             rhi_set_i1(rhi_uniform(&pipeline, "u_wake"), wake_slot);
             rhi_texture_bind(wake_slot, mode == wake_target || mode == surface_wake_target ? &wake_map.color :
                                        mode == wake_reversed ? &reversed : &wake);
-            rhi_draw(&geometry, 0);
+            rhi_draw(tessellated && !world ? &patches : &geometry, 0);
         }
         if (std::strcmp(backend, "gl")) {
             const rhi_texture_t invalid = {};
@@ -1927,12 +2166,12 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
             ok = check(rhi_check_errors("invalid active sea depth") == 1,
                        "invalid active sea depth was not reported") && ok;
             const int before = rhi_frame_stats().draws;
-            rhi_draw(&geometry, 0);
+            rhi_draw(tessellated ? &patches : &geometry, 0);
             ok = check(rhi_check_errors("invalid active sea draw") == 1 &&
                        rhi_frame_stats().draws == before,
                        "sea draw reused stale depth after an invalid bind") && ok;
             bind_sea_refraction_samplers(&detail_pipeline, false, &scene, &scene_depth, &fallback);
-            rhi_draw(&geometry, 0);
+            rhi_draw(tessellated ? &patches : &geometry, 0);
             ok = check(rhi_check_errors("sea sampler recovery") == 0 &&
                        rhi_frame_stats().draws == before + 1,
                        "valid inactive sea samplers did not restore drawing") && ok;
@@ -1964,6 +2203,7 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
     if (wake_map.fbo) rhi_target_free(&wake_map);
     if (reversed.id) rhi_texture_destroy(&reversed);
     if (wake.id) rhi_texture_destroy(&wake);
+    if (patches.vao) rhi_geometry_free(&patches);
     if (geometry.vao) rhi_geometry_free(&geometry);
     if (world_pipeline.id) rhi_pipeline_destroy(&world_pipeline);
     if (detail_pipeline.id) rhi_pipeline_destroy(&detail_pipeline);
@@ -1972,7 +2212,7 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
 }
 
 bool render_terrain_grid(const char *backend, const std::string &prefix, rhi_pipeline_t &copy,
-                         rhi_geometry_t &triangle, int window_w, int window_h) {
+                         rhi_geometry_t &triangle, int window_w, int window_h, bool tessellated = false) {
     using namespace mare::engine::render;
     constexpr int width = 128, height = 128, grid = 32, map_size = 16;
     enum Mode : size_t {
@@ -1991,8 +2231,13 @@ bool render_terrain_grid(const char *backend, const std::string &prefix, rhi_pip
     const char *uniforms[] = {"u_vp", "u_origin", "u_size", "u_hm", "u_geo", "u_k",
                               "u_det", "u_det_on", "u_atlas", "u_has_atlas", "u_ao", "u_ao_on", nullptr};
     rhi_pipeline_desc_t desc = {};
-    desc.vs = shader_source("terrain/terrain.vert");
+    desc.vs = shader_source(tessellated ? "terrain/terrain_tess.vert" : "terrain/terrain.vert");
     desc.fs = shader_source("terrain/terrain.frag");
+    if (tessellated) {
+        desc.tcs = shader_source("terrain/terrain.tesc");
+        desc.tes = shader_source("terrain/terrain.tese");
+        desc.patch_verts = 4;
+    }
     desc.layout = &layout; desc.uniforms = uniforms; desc.depth_test = 1; desc.depth_write = 1;
     rhi_pipeline_t pipeline = rhi_pipeline_make(&desc);
     const rhi_attr_t copy_attrs[] = {{"a_pos", 0, 2, 0, 0}};
@@ -2015,7 +2260,8 @@ bool render_terrain_grid(const char *backend, const std::string &prefix, rhi_pip
         for (int x = 0; x < grid; ++x) {
             const unsigned a = (unsigned)(y * (grid + 1) + x), b = a + 1;
             const unsigned c = a + grid + 1, d = c + 1;
-            indices.insert(indices.end(), {a, c, b, b, c, d});
+            if (tessellated) indices.insert(indices.end(), {a, b, d, c});
+            else indices.insert(indices.end(), {a, c, b, b, c, d});
         }
     rhi_geometry_t geometry = rhi_geometry_make(&layout, vertices.data(), (int)vertices.size() / 3,
                                                  indices.data(), (int)indices.size());
@@ -2153,6 +2399,7 @@ bool render_terrain_grid(const char *backend, const std::string &prefix, rhi_pip
             const bool ao_enabled = mode == ao_cpu || mode == ao_target;
             rhi_target_begin(&outputs[mode], 0.07f, 0.10f, 0.15f);
             rhi_pipeline_bind(&pipeline);
+            if (tessellated) rhi_set_f2(rhi_uniform(&pipeline, "u_tess"), 512, 7);
             rhi_set_mat4(rhi_uniform(&pipeline, "u_vp"), projection);
             rhi_set_f2(rhi_uniform(&pipeline, "u_origin"), -1, -1);
             rhi_set_f1(rhi_uniform(&pipeline, "u_size"), 2);
@@ -2787,8 +3034,9 @@ bool render_remaining_passes(const char *backend, const std::string &prefix, rhi
 bool render_research_ui(const char *backend, const std::string &prefix, rhi_geometry_t &triangle,
                         int window_w, int window_h) {
     constexpr int width = 128, height = 128;
-    enum Mode : size_t { cpu, target, reslot, translated, scissored, transparent };
-    const char *names[] = {"cpu", "target", "reslot", "translated", "scissored", "transparent"};
+    enum Mode : size_t { cpu, target, reslot, translated, scissored, transparent, empty, empty_height, outside };
+    const char *names[] = {"cpu", "target", "reslot", "translated", "scissored", "transparent",
+                           "empty", "empty-height", "outside"};
     using namespace mare_liberum::research_ui::shader;
     const char *uniforms[] = {"u_screen", "u_translate", "u_texture", nullptr};
     rhi_pipeline_desc_t desc = {};
@@ -2811,7 +3059,11 @@ bool render_research_ui(const char *backend, const std::string &prefix, rhi_geom
         112, 108, 1, 1, 0, 0, 0, 0, 16, 108, 0, 1, 0, 0, 0, 0,
     };
     const unsigned indices[] = {0, 1, 2, 0, 2, 3};
+    float nonindexed_vertices[6 * 8];
+    for (size_t i = 0; i < 6; ++i)
+        std::memcpy(nonindexed_vertices + i * 8, vertices + indices[i] * 8, 8 * sizeof(float));
     rhi_geometry_t quad = rhi_geometry_make(&layout, vertices, 4, indices, 6);
+    rhi_geometry_t nonindexed_quad = rhi_geometry_make(&layout, nonindexed_vertices, 6, nullptr, 0);
     rhi_geometry_t zero_quad = rhi_geometry_make(&layout, zero_vertices, 4, indices, 6);
     std::array<unsigned char, 8 * 8 * 4> pixels = {};
     for (int y = 0; y < 8; ++y)
@@ -2824,7 +3076,7 @@ bool render_research_ui(const char *backend, const std::string &prefix, rhi_geom
     rhi_target_t source_target = rhi_target_make(8, 8, RHI_FMT_RGBA8, 0);
     std::array<rhi_target_t, sizeof names / sizeof names[0]> outputs = {};
     for (rhi_target_t &out : outputs) out = rhi_target_make(width, height, RHI_FMT_RGBA8, 0);
-    bool ok = check(research.id && copy.id && quad.vao && zero_quad.vao && upload.id && source_target.fbo &&
+    bool ok = check(research.id && copy.id && quad.vao && nonindexed_quad.vao && zero_quad.vao && upload.id && source_target.fbo &&
                     std::all_of(outputs.begin(), outputs.end(), [](const rhi_target_t &t) { return t.fbo != 0; }),
                     "research UI resources were not created");
     if (ok) ok = check(rhi_frame_begin(window_w, window_h, 0, 0, 0) == RHI_FRAME_READY,
@@ -2845,8 +3097,12 @@ bool render_research_ui(const char *backend, const std::string &prefix, rhi_geom
             rhi_set_i1(rhi_uniform(&research, "u_texture"), slot);
             rhi_texture_bind(slot, mode == target ? &source_target.color : &upload);
             if (mode == scissored) rhi_scissor(32, 32, 32, 32);
+            if (mode == empty) rhi_scissor(0, 0, 0, 32);
+            if (mode == empty_height) rhi_scissor(0, 0, 32, 0);
+            if (mode == outside) rhi_scissor(width + 10, 0, 32, 32);
             rhi_draw(mode == transparent ? &zero_quad : &quad, 0);
-            if (mode == scissored) rhi_scissor_off();
+            if (mode == empty || mode == empty_height || mode == outside) rhi_draw(&nonindexed_quad, 0);
+            if (mode == scissored || mode == empty || mode == empty_height || mode == outside) rhi_scissor_off();
         }
         rhi_backbuffer(window_w, window_h);
         ok = check(rhi_frame_end() == RHI_FRAME_READY, "research UI frame did not present");
@@ -2860,6 +3116,7 @@ bool render_research_ui(const char *backend, const std::string &prefix, rhi_geom
     if (source_target.fbo) rhi_target_free(&source_target);
     if (upload.id) rhi_texture_destroy(&upload);
     if (zero_quad.vao) rhi_geometry_free(&zero_quad);
+    if (nonindexed_quad.vao) rhi_geometry_free(&nonindexed_quad);
     if (quad.vao) rhi_geometry_free(&quad);
     if (copy.id) rhi_pipeline_destroy(&copy);
     if (research.id) rhi_pipeline_destroy(&research);
@@ -2954,10 +3211,90 @@ bool render_anisotropy(const char *backend, const std::string &prefix, rhi_geome
     return check(rhi_check_errors("experimental anisotropy") == 0, "anisotropy reported RHI errors") && ok;
 }
 
+bool render_tessellation(const char *backend, const std::string &prefix, int window_w, int window_h) {
+    constexpr int size = 128;
+    const rhi_attr_t attrs[] = {{"a_pos", 0, 2, 0, 0}};
+    const rhi_layout_t layout = {attrs, 1, {2 * (int)sizeof(float), 0}};
+    std::vector<unsigned char> pixels(8 * 8 * 4);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            size_t i = (size_t)(y * 8 + x) * 4;
+            pixels[i] = (unsigned char)(y * 28 + x * 3);
+            pixels[i + 3] = 255;
+        }
+    for (int points : {3, 4}) {
+        rhi_pipeline_desc_t desc = {};
+        desc.vs = shader_source("tests/tess.vert");
+        desc.fs = shader_source("tests/tess.frag");
+        desc.tcs = shader_source(points == 3 ? "tests/tess_tri.tesc" : "tests/tess_quad.tesc");
+        desc.tes = shader_source(points == 3 ? "tests/tess_tri.tese" : "tests/tess_quad.tese");
+        desc.layout = &layout; desc.patch_verts = points; desc.depth_test = desc.depth_write = 1;
+        rhi_pipeline_t pipeline = rhi_pipeline_make(&desc);
+        const float triangle[] = {-0.8f, -0.75f, 0.75f, -0.65f, -0.15f, 0.75f};
+        const float quad[] = {-0.8f, -0.75f, 0.75f, -0.65f, 0.65f, 0.75f, -0.7f, 0.65f};
+        const unsigned indices[] = {0, 1, 2, 3};
+        rhi_geometry_t geometry = rhi_geometry_make(&layout, points == 3 ? triangle : quad, points, nullptr, 0);
+        rhi_geometry_t indexed = rhi_geometry_make(&layout, points == 3 ? triangle : quad, points, indices, points);
+        rhi_texture_t texture = rhi_texture_make(8, 8, RHI_FMT_RGBA8, RHI_FILTER_LINEAR,
+                                                RHI_WRAP_CLAMP, pixels.data());
+        rhi_target_t height = rhi_target_make(8, 8, RHI_FMT_RGBA8, 0);
+        if (height.fbo) rhi_texture_update(&height.color, pixels.data());
+        std::array<rhi_target_t, 6> targets = {};
+        for (auto &target : targets) target = rhi_target_make(size, size, RHI_FMT_RGBA8, 1);
+        bool ok = check(pipeline.id && pipeline.patches == points && geometry.vao && indexed.vao && texture.id &&
+                        height.fbo && std::all_of(targets.begin(), targets.end(),
+                            [](const rhi_target_t &target) { return target.fbo != 0; }),
+                        "tessellation resources were not created");
+        if (ok) ok = check(rhi_frame_begin(window_w, window_h, 0, 0, 0) == RHI_FRAME_READY,
+                           "tessellation frame did not begin");
+        if (ok) {
+            for (size_t mode = 0; mode < targets.size(); ++mode) {
+                rhi_target_begin(&targets[mode], 0, 0, 0);
+                rhi_pipeline_bind(&pipeline);
+                rhi_set_f1(rhi_uniform(&pipeline, "u_scale"), 1.f);
+                rhi_set_f1(rhi_uniform(&pipeline, "u_level"), mode == 0 ? 1.f : 7.f);
+                rhi_set_f1(rhi_uniform(&pipeline, "u_bend"), mode == 1 ? 0.f : 0.2f);
+                rhi_set_i1(rhi_uniform(&pipeline, "u_height"), mode == 4 ? 3 : 1);
+                rhi_texture_bind(mode == 4 ? 3 : 1, mode == 3 || mode == 4 ? &height.color : &texture);
+                rhi_draw(mode == 5 ? &indexed : &geometry, 0);
+            }
+            rhi_backbuffer(window_w, window_h);
+            rhi_geometry_free(&geometry); rhi_geometry_free(&indexed);
+            rhi_texture_destroy(&texture); rhi_target_free(&height);
+            rhi_pipeline_destroy(&pipeline);
+            ok = check(rhi_frame_end() == RHI_FRAME_READY &&
+                       rhi_check_errors("tessellation draw and retirement") == 0,
+                       "tessellation draw, submit or deferred retirement failed") && ok;
+        }
+        for (size_t mode = 0; mode < targets.size() && ok; ++mode) {
+            std::vector<unsigned char> color((size_t)size * size * 4);
+            std::vector<float> depth((size_t)size * size);
+            ok = read_target(backend, targets[mode], RHI_FMT_RGBA8, color);
+            rhi_read_depth(&targets[mode], depth.data());
+            for (int y = 0; y < size / 2; ++y)
+                for (int x = 0; x < size; ++x)
+                    std::swap(depth[(size_t)y * size + x], depth[(size_t)(size - 1 - y) * size + x]);
+            std::vector<unsigned char> depth_bytes(depth.size() * sizeof(float));
+            std::memcpy(depth_bytes.data(), depth.data(), depth_bytes.size());
+            const std::string name = prefix + "-tess-" + std::to_string(points) + "-" + std::to_string(mode);
+            ok = save(name + ".rgba", color) && save(name + ".f32", depth_bytes) && ok;
+        }
+        for (auto &target : targets) if (target.fbo) rhi_target_free(&target);
+        if (pipeline.id) rhi_pipeline_destroy(&pipeline);
+        if (geometry.vao) rhi_geometry_free(&geometry);
+        if (indexed.vao) rhi_geometry_free(&indexed);
+        if (texture.id) rhi_texture_destroy(&texture);
+        if (height.fbo) rhi_target_free(&height);
+        if (!ok) return false;
+    }
+    return check(rhi_check_errors("tessellation probe") == 0, "tessellation probe reported errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-    if ((argc != 3 && (argc != 4 || std::strcmp(argv[3], "--anisotropy-only"))) ||
+    if ((argc != 3 && (argc != 4 || (std::strcmp(argv[3], "--anisotropy-only") &&
+                                                   std::strcmp(argv[3], "--tessellation-only")))) ||
         (std::strcmp(argv[1], "gl") && std::strcmp(argv[1], "vulkan") &&
                       std::strcmp(argv[1], "dx12"))) {
         std::fprintf(stderr, "expected backend (gl, vulkan or dx12), capture prefix and optional --anisotropy-only\n");
@@ -2967,6 +3304,10 @@ int main(int argc, char **argv) {
     mare::platform::WindowDesc desc;
     desc.title = "Mare experimental wake shader smoke";
     desc.width = 320; desc.height = 240; desc.no_client_api = std::strcmp(backend, "gl") != 0;
+    if (argc == 4 && !std::strcmp(argv[3], "--tessellation-only")) {
+        desc.gl_major = 4;
+        desc.gl_minor = 0;
+    }
     std::unique_ptr<mare::platform::Window> window = mare::platform::create_window(desc);
     if (!check((bool)window, "wake test window creation failed")) return 2;
     rhi_register_backends();
@@ -2981,6 +3322,30 @@ int main(int argc, char **argv) {
                     "experimental wake pass must not imply complete gameplay support");
     const rhi_attr_t attrs[] = {{"a_pos", 0, 2, 0, 0}};
     const rhi_layout_t layout = {attrs, 1, {2 * (int)sizeof(float), 0}};
+    if (argc == 4 && !std::strcmp(argv[3], "--tessellation-only")) {
+        int width = 0, height = 0;
+        window->framebuffer_size(&width, &height);
+        ok = check(width > 0 && height > 0, "tessellation window has no framebuffer") && ok;
+        if (ok) ok = render_tessellation(backend, argv[2], width, height);
+        const float vertices[] = {-1, -1, 3, -1, -1, 3};
+        rhi_geometry_t triangle = rhi_geometry_make(&layout, vertices, 3, nullptr, 0);
+        const char *copy_uniforms[] = {"u_fade", "u_src", "u_texel", "u_offset", nullptr};
+        rhi_pipeline_desc_t copy_desc = {};
+        copy_desc.vs = shader_source("common/fullscreen.vert");
+        copy_desc.fs = shader_source("fx/wake_decay.frag");
+        copy_desc.layout = &layout; copy_desc.uniforms = copy_uniforms;
+        rhi_pipeline_t copy = rhi_pipeline_make(&copy_desc);
+        ok = check(triangle.vao && copy.id, "tessellation scene copy resources were not created") && ok;
+        if (ok) ok = render_sea_detail(backend, argv[2], copy, triangle, width, height, true);
+        if (ok) ok = render_terrain_grid(backend, argv[2], copy, triangle, width, height, true);
+        if (ok) ok = render_mesh_surface(backend, argv[2], width, height, true);
+        if (triangle.vao) rhi_geometry_free(&triangle);
+        if (copy.id) rhi_pipeline_destroy(&copy);
+        if (!std::strcmp(backend, "dx12") && std::getenv("MARE_DX12_DEBUG"))
+            ok = check(mare::engine::rhi::dx12_debug_errors() == 0, "DX12 tessellation validation failed") && ok;
+        rhi_shutdown();
+        return ok ? 0 : 1;
+    }
     if (argc == 4) {
         const float vertices[] = {-1, -1, 3, -1, -1, 3};
         rhi_geometry_t triangle = rhi_geometry_make(&layout, vertices, 3, nullptr, 0);
@@ -3049,10 +3414,24 @@ int main(int argc, char **argv) {
     ok = check(width > 0 && height > 0, "invalid wake window dimensions") && ok;
     const char *names[] = {"clear", "first", "second", "combined", "stationary"};
     for (rhi_format_t format : {RHI_FMT_RGBA8, RHI_FMT_RGBA16F}) {
+        int cached_buffers = 0;
         for (int mode = 0; mode < 5 && ok; ++mode) {
             std::string path = std::string(argv[2]) + (format == RHI_FMT_RGBA8 ? "-rgba8-" : "-rgba16f-") +
                                names[mode] + ".bin";
             ok = render(backend, path, pipeline, geometry, format, mode, width, height);
+            if (ok && std::strcmp(backend, "gl") && mode == 1) {
+                cached_buffers = rhi_memory().nbuffers;
+                ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                           rhi_frame_end() == RHI_FRAME_READY &&
+                           rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                           rhi_frame_end() == RHI_FRAME_READY &&
+                           rhi_memory().nbuffers == cached_buffers &&
+                           rhi_check_errors("native draw cache retirement") == 0,
+                           "native backend did not retain the completed draw buffer") && ok;
+            } else if (ok && std::strcmp(backend, "gl") && mode == 2) {
+                ok = check(rhi_memory().nbuffers == cached_buffers,
+                           "native backend did not reuse the completed draw buffer") && ok;
+            }
         }
         if (ok) {
             const std::string prefix = std::string(argv[2]) + (format == RHI_FMT_RGBA8 ? "-rgba8" : "-rgba16f");
@@ -3082,7 +3461,100 @@ int main(int argc, char **argv) {
     if (pipeline.id) rhi_pipeline_destroy(&pipeline);
     if (!std::strcmp(backend, "dx12") && std::getenv("MARE_DX12_DEBUG"))
         ok = check(mare::engine::rhi::dx12_debug_errors() == 0, "DX12 wake validation reported errors") && ok;
+    if (ok && !std::strcmp(backend, "vulkan") && std::getenv("MARE_TEST_NATIVE_COMPARE_VULKAN_BACKBUFFER")) {
+        std::vector<unsigned char> pixels((size_t)width * height * 4, 17);
+        ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                   mare::engine::rhi::vulkan_backbuffer_capture_record() == 1 &&
+                   mare::engine::rhi::vulkan_backbuffer_submit_failure_probe() == 1 &&
+                   rhi_check_errors("expected Vulkan probe submission failure") == 1,
+                   "Vulkan probe submission failure was not reported") && ok;
+        ok = check(!mare::engine::rhi::vulkan_backbuffer_capture_read(pixels.data(), pixels.size()) &&
+                   std::all_of(pixels.begin(), pixels.end(), [](unsigned char p) { return p == 17; }) &&
+                   rhi_check_errors("expected failed Vulkan probe read") == 1,
+                   "Vulkan failed submission exposed probe output") && ok;
+        ok = check(mare::engine::rhi::vulkan_shutdown_wait_failure_probe() == 1 &&
+                   rhi_check_errors("expected Vulkan probe shutdown failure") == 1,
+                   "Vulkan failed shutdown did not retain the probe") && ok;
+        rhi_shutdown();
+        if (ok) {
+            rhi_init();
+            ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                       mare::engine::rhi::vulkan_backbuffer_capture_record() == 1 &&
+                       rhi_frame_end() == RHI_FRAME_READY &&
+                       mare::engine::rhi::vulkan_backbuffer_wait_failure_probe() == 1 &&
+                       rhi_check_errors("expected Vulkan probe wait failure") == 1,
+                       "Vulkan probe wait failure was not reported") && ok;
+            ok = check(mare::engine::rhi::vulkan_shutdown_wait_failure_probe() == 1 &&
+                       rhi_check_errors("expected Vulkan probe wait shutdown failure") == 1,
+                       "Vulkan failed shutdown did not retain the submitted probe") && ok;
+        }
+        rhi_shutdown();
+        if (ok) {
+            rhi_init();
+            ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                       rhi_frame_end() == RHI_FRAME_READY &&
+                       rhi_check_errors("after Vulkan probe shutdown retry") == 0,
+                       "Vulkan did not recover after probe shutdown retry") && ok;
+        }
+    }
+#ifdef _WIN32
+    if (ok && !std::strcmp(backend, "dx12")) {
+        ok = test_dx12_backbuffer_resize(*window, width, height);
+        window->framebuffer_size(&width, &height);
+    }
+#endif
+    if (ok && !std::strcmp(backend, "dx12")) {
+        std::vector<unsigned char> pixels((size_t)width * height * 4, 17);
+        ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                   mare::engine::rhi::dx12_backbuffer_capture_record() == 1,
+                   "DX12 failure probe could not record backbuffer") && ok;
+        if (ok) {
+            ok = check(mare::engine::rhi::dx12_signal_failure_probe() == 1 &&
+                       rhi_check_errors("expected probe submission failure") == 1,
+                       "DX12 probe submission failure was not reported") && ok;
+            ok = check(!mare::engine::rhi::dx12_backbuffer_capture_read(pixels.data(), pixels.size()) &&
+                       std::all_of(pixels.begin(), pixels.end(), [](unsigned char p) { return p == 17; }) &&
+                       rhi_check_errors("expected failed probe read") == 1,
+                       "DX12 failed submission exposed probe output") && ok;
+            ok = check(mare::engine::rhi::dx12_shutdown_wait_failure_probe() == 1 &&
+                       rhi_check_errors("expected probe shutdown failure") == 1,
+                       "DX12 failed shutdown did not retain the probe") && ok;
+        }
+        rhi_shutdown();
+        if (ok) {
+            rhi_init();
+            ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                       rhi_frame_end() == RHI_FRAME_READY &&
+                       rhi_check_errors("after probe shutdown retry") == 0,
+                       "DX12 did not recover after probe shutdown retry") && ok;
+        }
+        if (ok) {
+            ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                       mare::engine::rhi::dx12_backbuffer_capture_record() == 1 &&
+                       rhi_frame_end() == RHI_FRAME_READY &&
+                       mare::engine::rhi::dx12_backbuffer_wait_failure_probe() == 1 &&
+                       rhi_check_errors("expected probe wait failure") == 1,
+                       "DX12 probe read did not preserve output on simulated wait failure") && ok;
+            ok = check(mare::engine::rhi::dx12_shutdown_wait_failure_probe() == 1 &&
+                       rhi_check_errors("expected probe wait shutdown failure") == 1,
+                       "DX12 failed shutdown did not retain the submitted probe") && ok;
+        }
+        rhi_shutdown();
+        if (ok) {
+            rhi_init();
+            ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
+                       rhi_frame_end() == RHI_FRAME_READY &&
+                       rhi_check_errors("after probe wait shutdown retry") == 0,
+                       "DX12 did not recover after probe wait shutdown retry") && ok;
+        }
+    }
     rhi_shutdown();
+    if (std::strcmp(backend, "gl")) {
+        const rhi_mem_t remaining = rhi_memory();
+        ok = check(remaining.buffers == 0 && remaining.nbuffers == 0 &&
+                   remaining.textures == 0 && remaining.ntextures == 0 && remaining.targets == 0,
+                   "native draw resources remained after shutdown") && ok;
+    }
     if (ok) std::printf("%s real wake shader render and readback passed\n", backend);
     return ok ? 0 : 1;
 }

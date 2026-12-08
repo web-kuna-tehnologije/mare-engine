@@ -319,6 +319,7 @@ if(MARE_GLFW_OK)
                 --spirv-val "${MARE_SPIRV_VAL}" --dxc "${MARE_DXC}"
             DEPENDS "${MARE_NATIVE_UI_SOURCE}" "${MARE_NATIVE_DEBUG_SOURCE}" "${MARE_NATIVE_UI_TOOL}"
                 "${MARE_ROOT}/tools/native_pipeline_compile.py"
+                "${MARE_ROOT}/tools/native_tessellation_hlsl.py"
                 "${MARE_ROOT}/tools/native_shader_embed.py"
                 "${MARE_ROOT}/tools/native_shader_inputs.py"
                 "${MARE_ROOT}/tools/native_shader_bindings.py"
@@ -412,6 +413,14 @@ if(MARE_GLFW_OK)
                 "${MARE_GAME_SHADER_ROOT}/terrain/terrain.vert" "${MARE_GAME_SHADER_ROOT}/terrain/terrain.frag"
                 "${MARE_GAME_SHADER_ROOT}/terrain/material_hash_probe.frag"
                 "${MARE_GAME_SHADER_ROOT}/terrain/rgba_copy_probe.frag"
+                "${MARE_GAME_SHADER_ROOT}/tests/tess.vert" "${MARE_GAME_SHADER_ROOT}/tests/tess.frag"
+                "${MARE_GAME_SHADER_ROOT}/tests/tess_tri.tesc" "${MARE_GAME_SHADER_ROOT}/tests/tess_tri.tese"
+                "${MARE_GAME_SHADER_ROOT}/tests/tess_quad.tesc" "${MARE_GAME_SHADER_ROOT}/tests/tess_quad.tese"
+                "${MARE_GAME_SHADER_ROOT}/sea/sea_tess.vert" "${MARE_GAME_SHADER_ROOT}/sea/sea.tesc"
+                "${MARE_GAME_SHADER_ROOT}/sea/sea.tese" "${MARE_GAME_SHADER_ROOT}/terrain/terrain_tess.vert"
+                "${MARE_GAME_SHADER_ROOT}/terrain/terrain.tesc" "${MARE_GAME_SHADER_ROOT}/terrain/terrain.tese"
+                "${MARE_GAME_SHADER_ROOT}/meshes/ground_tess.vert" "${MARE_GAME_SHADER_ROOT}/meshes/ground.tesc"
+                "${MARE_GAME_SHADER_ROOT}/meshes/ground.tese"
                 "${MARE_GAME_SHADER_ROOT}/sky/sky.frag" "${MARE_GAME_SHADER_ROOT}/sky/overhead.frag"
                 ${MARE_GAME_SHADER_INCLUDES} "${MARE_WAKE_SOURCE}" "${MARE_ICONS_SOURCE}" "${MARE_PROXY_SOURCE}"
                 "${MARE_HDR_SOURCE}" "${MARE_MESH_SOURCE}" "${MARE_SEA_SOURCE}" "${MARE_TERRAIN_SOURCE}"
@@ -420,10 +429,14 @@ if(MARE_GLFW_OK)
                 "${MARE_ROOT}/tools/native_game_shader_embed.py"
                 "${MARE_ROOT}/tools/native_shader_embed.py" "${MARE_ROOT}/tools/native_shader_inputs.py"
                 "${MARE_ROOT}/tools/native_pipeline_compile.py" "${MARE_ROOT}/tools/native_shader_bindings.py"
+                "${MARE_ROOT}/tools/native_tessellation_hlsl.py"
             COMMENT "Compiling exact experimental game shaders"
             VERBATIM)
         target_sources(mare_render_backends PRIVATE "${MARE_NATIVE_GAME_HEADER}")
         target_compile_definitions(mare_render_backends PRIVATE MARE_EXPERIMENTAL_NATIVE_GAME_PASSES=1)
+        if(MARE_TEST_NATIVE_GAME_INTEGRATION)
+            target_compile_definitions(mare_render_backends PRIVATE MARE_TEST_NATIVE_GAME_INTEGRATION=1)
+        endif()
     endif()
 endif()
 
