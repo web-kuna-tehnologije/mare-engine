@@ -288,6 +288,7 @@ public:
     int shadow_sampler_probe();
     int viewport_probe(bool inject_present_failure = false);
     int resource_idle_failure_probe(int mode);
+    int texture_device_lost_probe(int mode);
     int viewport_failure_probe() {
         const size_t targets = offscreen_targets_.size();
         const int result = viewport_probe(true);
@@ -1531,8 +1532,10 @@ rhi_texture_t VulkanDevice::make_texture(int w, int h, rhi_format_t format, rhi_
     if (depth) image.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else if (target) image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateImage(device_, &image, nullptr, &texture.image) != VK_SUCCESS) {
-        LOG_ERROR("rhi", "vulkan: texture image creation failed");
+    VkResult status = vkCreateImage(device_, &image, nullptr, &texture.image);
+    if (status != VK_SUCCESS) {
+        note_device_lost("texture image creation", status);
+        LOG_ERROR("rhi", "vulkan: texture image creation failed (%d)", (int)status);
         return {};
     }
     VkMemoryRequirements requirements = {};
@@ -1542,9 +1545,12 @@ rhi_texture_t VulkanDevice::make_texture(int w, int h, rhi_format_t format, rhi_
     allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocation.allocationSize = requirements.size;
     allocation.memoryTypeIndex = type < 0 ? 0u : (uint32_t)type;
-    if (type < 0 || vkAllocateMemory(device_, &allocation, nullptr, &texture.memory) != VK_SUCCESS ||
-        vkBindImageMemory(device_, texture.image, texture.memory, 0) != VK_SUCCESS) {
-        LOG_ERROR("rhi", "vulkan: texture memory allocation or binding failed");
+    status = type < 0 ? VK_ERROR_FEATURE_NOT_PRESENT :
+        vkAllocateMemory(device_, &allocation, nullptr, &texture.memory);
+    if (status == VK_SUCCESS) status = vkBindImageMemory(device_, texture.image, texture.memory, 0);
+    if (status != VK_SUCCESS) {
+        note_device_lost("texture memory allocation or binding", status);
+        LOG_ERROR("rhi", "vulkan: texture memory allocation or binding failed (%d)", (int)status);
         free_texture(texture);
         return {};
     }
@@ -1564,12 +1570,18 @@ rhi_texture_t VulkanDevice::make_texture(int w, int h, rhi_format_t format, rhi_
     view.subresourceRange = {(VkImageAspectFlags)(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
                              0, texture.mip_levels, 0, 1};
     const VkSamplerCreateInfo sampler = texture_sampler_info(texture, anisotropy_);
-    if (vkCreateImageView(device_, &view, nullptr, &texture.view) != VK_SUCCESS ||
-        vkCreateSampler(device_, &sampler, nullptr, &texture.sampler) != VK_SUCCESS ||
-        (!((target || snapshot_uninitialized) && frame_open_ && !data) &&
+    status = vkCreateImageView(device_, &view, nullptr, &texture.view);
+    if (status == VK_SUCCESS) status = vkCreateSampler(device_, &sampler, nullptr, &texture.sampler);
+    if (status != VK_SUCCESS) {
+        note_device_lost("texture view or sampler creation", status);
+        LOG_ERROR("rhi", "vulkan: texture view or sampler creation failed (%d)", (int)status);
+        free_texture(texture);
+        return {};
+    }
+    if (!((target || snapshot_uninitialized) && frame_open_ && !data) &&
          !(frame_open_ ? upload_texture_in_frame(texture, 0, 0, w, h, data, true)
-                       : transfer_texture(texture, 0, 0, w, h, data, nullptr, true)))) {
-        LOG_ERROR("rhi", "vulkan: texture view, sampler or initial upload failed");
+                       : transfer_texture(texture, 0, 0, w, h, data, nullptr, true))) {
+        LOG_ERROR("rhi", "vulkan: texture initial upload failed");
         free_texture(texture);
         return {};
     }
@@ -2985,6 +2997,62 @@ static VKAPI_ATTR VkResult VKAPI_CALL reject_device_wait(VkDevice) {
 
 static VKAPI_ATTR VkResult VKAPI_CALL simulate_lost_device_wait(VkDevice) {
     return VK_ERROR_DEVICE_LOST;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL reject_lost_image_create(
+    VkDevice, const VkImageCreateInfo *, const VkAllocationCallbacks *, VkImage *) {
+    return VK_ERROR_DEVICE_LOST;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL reject_lost_image_memory(
+    VkDevice, const VkMemoryAllocateInfo *, const VkAllocationCallbacks *, VkDeviceMemory *) {
+    return VK_ERROR_DEVICE_LOST;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL reject_lost_image_bind(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) {
+    return VK_ERROR_DEVICE_LOST;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL reject_lost_image_view(
+    VkDevice, const VkImageViewCreateInfo *, const VkAllocationCallbacks *, VkImageView *) {
+    return VK_ERROR_DEVICE_LOST;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL reject_lost_image_sampler(
+    VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *) {
+    return VK_ERROR_DEVICE_LOST;
+}
+
+int VulkanDevice::texture_device_lost_probe(int mode) {
+    if (!native_ready_ || frame_open_ || mode < 0 || mode > 4) return -1;
+    const unsigned char pixels[4] = {23, 42, 63, 84};
+    const rhi_texture_t retained = texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+    if (!retained.id || check_errors("before texture device-loss injection")) return 0;
+    const rhi_mem_t before = memory();
+    const auto create = vkCreateImage;
+    const auto allocate = vkAllocateMemory;
+    const auto bind = vkBindImageMemory;
+    const auto view = vkCreateImageView;
+    const auto sampler = vkCreateSampler;
+    switch (mode) {
+    case 0: vkCreateImage = reject_lost_image_create; break;
+    case 1: vkAllocateMemory = reject_lost_image_memory; break;
+    case 2: vkBindImageMemory = reject_lost_image_bind; break;
+    case 3: vkCreateImageView = reject_lost_image_view; break;
+    case 4: vkCreateSampler = reject_lost_image_sampler; break;
+    }
+    const rhi_texture_t failed = texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+    vkCreateImage = create;
+    vkAllocateMemory = allocate;
+    vkBindImageMemory = bind;
+    vkCreateImageView = view;
+    vkCreateSampler = sampler;
+    const rhi_mem_t after = memory();
+    if (failed.id || ready_ || native_ready_ || !std::strstr(info(), "device lost") ||
+        textures_.count(retained.id) != 1 || after.textures != before.textures ||
+        after.ntextures != before.ntextures || after.targets != before.targets ||
+        after.buffers != before.buffers || after.nbuffers != before.nbuffers ||
+        check_errors("expected texture allocation device loss") != 1) {
+        LOG_ERROR("rhi", "vulkan: texture device-loss mode %d violated fail-stop or retention", mode);
+        return 0;
+    }
+    return 1;
 }
 
 int VulkanDevice::resource_idle_failure_probe(int mode) {
@@ -4873,6 +4941,9 @@ int vulkan_viewport_failure_probe() {
 int vulkan_resource_idle_failure_probe(int mode) {
     return static_cast<VulkanDevice &>(vulkan_device()).resource_idle_failure_probe(mode);
 }
+int vulkan_texture_device_lost_probe(int mode) {
+    return static_cast<VulkanDevice &>(vulkan_device()).texture_device_lost_probe(mode);
+}
 int vulkan_swapchain_failure_probe() {
     return static_cast<VulkanDevice &>(vulkan_device()).swapchain_failure_probe();
 }
@@ -4990,6 +5061,7 @@ int vulkan_shadow_sampler_probe() { return -1; }
 int vulkan_viewport_probe() { return -1; }
 int vulkan_viewport_failure_probe() { return -1; }
 int vulkan_resource_idle_failure_probe(int) { return -1; }
+int vulkan_texture_device_lost_probe(int) { return -1; }
 int vulkan_swapchain_failure_probe() { return -1; }
 int vulkan_frame_failure_probe(int) { return -1; }
 int vulkan_ui_present_failure_probe() { return -1; }

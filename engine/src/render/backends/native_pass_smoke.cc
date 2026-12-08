@@ -80,6 +80,8 @@ int main(int argc, char **argv) {
     const bool inject_vk_viewport = std::strcmp(backend, "vulkan-viewport-failure") == 0;
     const bool inject_vk_lost_shutdown = std::strcmp(backend, "vulkan-lost-shutdown") == 0;
     const bool inject_vk_lost_frame = std::strcmp(backend, "vulkan-lost-frame") == 0;
+    const bool test_vk_texture_lost = std::strcmp(backend, "vulkan-texture-device-lost") == 0;
+    const bool test_dx12_texture_removed = std::strcmp(backend, "dx12-texture-device-removed") == 0;
     const char *idle_modes[] = {"vulkan-texture-idle-failure", "vulkan-destroy-idle-failure",
         "vulkan-target-idle-failure", "vulkan-geometry-update-idle-failure",
         "vulkan-instance-idle-failure", "vulkan-geometry-free-idle-failure", "vulkan-resize-idle-failure"};
@@ -88,10 +90,11 @@ int main(int argc, char **argv) {
     if (inject_vk_transfer || inject_vk_initial || inject_vk_update || inject_vk_shadow ||
         inject_vk_selftest || inject_vk_render1 || inject_vk_render2 || inject_vk_sky ||
         inject_vk_acquire || inject_vk_present || inject_vk_viewport || inject_vk_lost_shutdown || inject_vk_lost_frame ||
-        inject_vk_idle >= 0) backend = "vulkan";
+        inject_vk_idle >= 0 || test_vk_texture_lost) backend = "vulkan";
     if (inject_signal_failure || inject_transfer_failure || inject_mip_failure || inject_shadow_failure ||
         inject_device_removed || inject_geometry_failure || inject_dx12_lost_shutdown ||
-        inject_dx12_update || inject_dx12_depth_update || inject_dx12_depth_read || inject_dx12_update_mip) backend = "dx12";
+        inject_dx12_update || inject_dx12_depth_update || inject_dx12_depth_read || inject_dx12_update_mip ||
+        test_dx12_texture_removed) backend = "dx12";
     if (std::strcmp(backend, "vulkan-headless") == 0) {
         rhi_register_backends();
         rhi_select("vulkan");
@@ -116,6 +119,36 @@ int main(int argc, char **argv) {
     rhi_select(backend);
     rhi_set_native_window(window->native_window_handle(), window->native_instance_handle());
     rhi_init();
+
+    if (test_vk_texture_lost) {
+        for (int mode = 0; mode < 5; ++mode) {
+            const int passed = mare::engine::rhi::vulkan_texture_device_lost_probe(mode);
+            rhi_shutdown();
+            const rhi_mem_t remaining = rhi_memory();
+            if (passed != 1 || remaining.textures || remaining.ntextures || remaining.targets ||
+                remaining.buffers || remaining.nbuffers || rhi_check_errors("texture device-loss shutdown")) {
+                std::fprintf(stderr, "Vulkan texture device-loss mode %d failed\n", mode);
+                return 1;
+            }
+            if (mode < 4) rhi_init();
+        }
+        std::printf("Vulkan texture device-loss fail-stop and cleanup passed for all five allocation stages\n");
+        return 0;
+    }
+
+    if (test_dx12_texture_removed) {
+        const int passed = mare::engine::rhi::dx12_texture_device_removed_probe();
+        const int debug_errors = std::getenv("MARE_DX12_DEBUG") ? mare::engine::rhi::dx12_debug_errors() : 0;
+        rhi_shutdown();
+        const rhi_mem_t remaining = rhi_memory();
+        if (passed != 1 || debug_errors || remaining.textures || remaining.ntextures || remaining.targets ||
+            remaining.buffers || remaining.nbuffers || rhi_check_errors("texture removal shutdown")) {
+            std::fprintf(stderr, "DX12 texture allocation removal fail-stop or cleanup failed\n");
+            return 1;
+        }
+        std::printf("DX12 texture allocation removal fail-stop and cleanup passed\n");
+        return 0;
+    }
 
     if (test_vk_geometry_alloc || test_dx12_geometry_alloc) {
         const int probe = test_vk_geometry_alloc

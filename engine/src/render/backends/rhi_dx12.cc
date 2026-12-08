@@ -573,6 +573,7 @@ public:
     }
     unsigned mip_pipeline_count() const { return (unsigned)mip_pipelines_.size(); }
     int geometry_allocation_failure_probe();
+    int texture_device_removed_probe();
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int test_arm_geometry_allocation_failure(int countdown) {
         if (!native_ready_ || countdown < 1 || inject_geometry_allocation_countdown_) return 0;
@@ -619,6 +620,7 @@ private:
     bool inject_transfer_signal_failure_ = false;
     bool inject_mip_signal_failure_ = false;
     bool inject_device_removed_ = false;
+    bool inject_texture_creation_removed_ = false;
     std::vector<IUnknown *> failed_submission_objects_;
     bool frame_open_ = false;
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
@@ -2361,9 +2363,14 @@ rhi_texture_t Dx12Device::make_texture(int w, int h, rhi_format_t format, rhi_fi
         if (texture.depth) clear.DepthStencil.Depth = 1.f;
         else clear.Color[3] = 1.f;
     }
-    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, target ? &clear : nullptr,
-                                                IID_PPV_ARGS(&texture.resource)))) {
-        LOG_ERROR("rhi", "dx12: texture creation failed");
+    const HRESULT allocation_result = inject_texture_creation_removed_ ? DXGI_ERROR_DEVICE_REMOVED :
+        device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            state, target ? &clear : nullptr, IID_PPV_ARGS(&texture.resource));
+    if (FAILED(allocation_result) || !texture.resource) {
+        const HRESULT failure = FAILED(allocation_result) ? allocation_result : E_FAIL;
+        note_device_removed("texture creation failed", failure);
+        LOG_ERROR("rhi", "dx12: texture creation failed (HRESULT 0x%08lx)", static_cast<unsigned long>(failure));
+        if (texture.resource) free_texture(texture);
         return {};
     }
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
@@ -2996,6 +3003,27 @@ int Dx12Device::texture_mip_readback(const rhi_texture_t *handle, unsigned level
 int Dx12Device::geometry_allocation_failure_probe() {
     if (!native_ready_ || frame_open_) return -1;
     return mare::engine::rhi::geometry_allocation_failure_probe(*this, inject_geometry_allocation_countdown_);
+}
+
+int Dx12Device::texture_device_removed_probe() {
+    if (!native_ready_ || frame_open_) return -1;
+    const unsigned char pixels[4] = {23, 42, 63, 84};
+    const rhi_texture_t retained = texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+    if (!retained.id || check_errors("before texture removal injection")) return 0;
+    const rhi_mem_t before = memory();
+    inject_device_removed_ = inject_texture_creation_removed_ = true;
+    const rhi_texture_t failed = texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+    inject_device_removed_ = inject_texture_creation_removed_ = false;
+    const rhi_mem_t after = memory();
+    if (failed.id || native_ready_ || !std::strstr(why_, "device removed reason") ||
+        textures_.count(retained.id) != 1 || after.textures != before.textures ||
+        after.ntextures != before.ntextures || after.targets != before.targets ||
+        after.buffers != before.buffers || after.nbuffers != before.nbuffers ||
+        check_errors("expected texture allocation device removal") != 1) {
+        LOG_ERROR("rhi", "dx12: texture removal violated fail-stop or retention");
+        return 0;
+    }
+    return 1;
 }
 
 rhi_geometry_t Dx12Device::geometry_make(const rhi_layout_t *layout, const void *verts, int nverts,
@@ -3798,6 +3826,13 @@ int dx12_geometry_probe() {
 int dx12_geometry_allocation_failure_probe() {
 #ifdef MARE_DX12_HEADERS
     return static_cast<Dx12Device &>(dx12_device()).geometry_allocation_failure_probe();
+#else
+    return -1;
+#endif
+}
+int dx12_texture_device_removed_probe() {
+#ifdef MARE_DX12_HEADERS
+    return static_cast<Dx12Device &>(dx12_device()).texture_device_removed_probe();
 #else
     return -1;
 #endif

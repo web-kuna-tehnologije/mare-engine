@@ -25,6 +25,7 @@ int vulkan_shadow_sampler_probe();    // 1 passed, 0 failed, -1 unavailable
 int vulkan_viewport_probe();
 int vulkan_viewport_failure_probe();
 int vulkan_resource_idle_failure_probe(int mode);
+int vulkan_texture_device_lost_probe(int mode); // simulated allocation loss; image/memory/bind/view/sampler
 int vulkan_frame_device_lost_probe();
 int vulkan_swapchain_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int vulkan_frame_failure_probe(int present); // diagnostic injection
@@ -61,6 +62,7 @@ int dx12_backbuffer_wait_failure_probe(); // simulated device removal during pro
 int dx12_geometry_signal_failure_probe();
 int dx12_present_failure_probe();     // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int dx12_device_removed_failure_probe(); // simulated fence removal and reason reporting
+int dx12_texture_device_removed_probe(); // simulated committed-resource allocation removal
 int dx12_signal_failure_probe();      // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int dx12_shutdown_wait_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int dx12_shutdown_device_removed_probe(); // simulated removal after real GPU idle
