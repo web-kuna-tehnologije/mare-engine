@@ -121,12 +121,14 @@ int main(int argc, char **argv) {
         const int probe = test_vk_geometry_alloc
             ? mare::engine::rhi::vulkan_geometry_allocation_failure_probe()
             : mare::engine::rhi::dx12_geometry_allocation_failure_probe();
+        const int debug_errors = test_dx12_geometry_alloc && std::getenv("MARE_DX12_DEBUG")
+            ? mare::engine::rhi::dx12_debug_errors() : 0;
         rhi_shutdown();
         const rhi_mem_t remaining = rhi_memory();
         const int shutdown_errors = rhi_check_errors("geometry allocation probe shutdown");
-        if (probe != 1 || shutdown_errors || remaining.buffers || remaining.nbuffers) {
-            std::fprintf(stderr, "%s geometry allocation failure probe failed (%d), shutdown errors=%d, buffers=%d/%zu\n",
-                         backend, probe, shutdown_errors, remaining.nbuffers, remaining.buffers);
+        if (probe != 1 || debug_errors || shutdown_errors || remaining.buffers || remaining.nbuffers) {
+            std::fprintf(stderr, "%s geometry allocation failure probe failed (%d), debug errors=%d, shutdown errors=%d, buffers=%d/%zu\n",
+                         backend, probe, debug_errors, shutdown_errors, remaining.nbuffers, remaining.buffers);
             return 1;
         }
         std::printf("%s geometry allocation failures and retry passed\n", backend);

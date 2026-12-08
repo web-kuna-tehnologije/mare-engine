@@ -820,16 +820,29 @@ void geometry_update(rhi_geometry_t *g, const void *verts, int nverts) {
 }
 
 void geometry_instances(rhi_geometry_t *g, const void *data, int n) {
-    if (n <= 0) return;
-    glBindBuffer(GL_ARRAY_BUFFER, g->ibo);
-    if (n > g->inst_capacity) {
-        rhi_mem.buffers -= (size_t)g->inst_capacity * g->inst_stride;
-        g->inst_capacity = n * 2;
-        rhi_mem.buffers += (size_t)g->inst_capacity * g->inst_stride;
+    if (n == 0) return;
+    texture_collect_errors("before geometry instance update");
+    if (!g || !g->ibo || !geometry_vertex_bytes.count(g->vbo) || !data || n < 0 ||
+        g->inst_stride <= 0 || g->inst_capacity <= 0) {
+        LOG_ERROR("rhi", "GL: invalid geometry instance update");
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return;
     }
+    const int capacity = n > g->inst_capacity ? (n <= INT_MAX / 2 ? n * 2 : n) : g->inst_capacity;
+    if ((size_t)capacity > (size_t)std::numeric_limits<GLsizeiptr>::max() / (size_t)g->inst_stride) {
+        LOG_ERROR("rhi", "GL: geometry instance allocation size overflow");
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return;
+    }
+    const size_t bytes = (size_t)capacity * g->inst_stride;
+    glBindBuffer(GL_ARRAY_BUFFER, g->ibo);
     // Replace the store before writing: the previous frame may still be reading it.
-    glBufferData(GL_ARRAY_BUFFER, (size_t)g->inst_capacity * g->inst_stride, 0, GL_STREAM_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, bytes, 0, GL_STREAM_DRAW);
+    if (texture_collect_errors("geometry instance allocation")) return;
+    rhi_mem.buffers += bytes - (size_t)g->inst_capacity * g->inst_stride;
+    g->inst_capacity = capacity;
     glBufferSubData(GL_ARRAY_BUFFER, 0, (size_t)n * g->inst_stride, data);
+    if (texture_collect_errors("geometry instance upload")) return;
     rhi_stats.upload_bytes += (size_t)n * g->inst_stride;
 }
 
