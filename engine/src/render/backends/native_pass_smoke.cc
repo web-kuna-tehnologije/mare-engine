@@ -49,6 +49,8 @@ int main(int argc, char **argv) {
     const bool test_dx12_geometry_alloc = std::strcmp(backend, "dx12-geometry-allocation-failure") == 0;
     const bool test_vk_geometry_reuse = std::strcmp(backend, "vulkan-dynamic-geometry-reuse") == 0;
     const bool test_dx12_geometry_reuse = std::strcmp(backend, "dx12-dynamic-geometry-reuse") == 0;
+    const bool test_vk_target_failure = std::strcmp(backend, "vulkan-target-creation-failure") == 0;
+    const bool test_dx12_target_failure = std::strcmp(backend, "dx12-target-creation-failure") == 0;
 #ifndef _WIN32
     if (test_vk_window_lifecycle) {
         std::fprintf(stderr, "Vulkan window lifecycle smoke mode requires Win32\n");
@@ -60,6 +62,8 @@ int main(int argc, char **argv) {
     if (test_dx12_geometry_alloc) backend = "dx12";
     if (test_vk_geometry_reuse) backend = "vulkan";
     if (test_dx12_geometry_reuse) backend = "dx12";
+    if (test_vk_target_failure) backend = "vulkan";
+    if (test_dx12_target_failure) backend = "dx12";
     const bool inject_signal_failure = std::strcmp(backend, "dx12-signal") == 0;
     const bool inject_transfer_failure = std::strcmp(backend, "dx12-transfer") == 0;
     const bool inject_mip_failure = std::strcmp(backend, "dx12-mip-failure") == 0;
@@ -123,6 +127,30 @@ int main(int argc, char **argv) {
     rhi_select(backend);
     rhi_set_native_window(window->native_window_handle(), window->native_instance_handle());
     rhi_init();
+
+    if (test_vk_target_failure || test_dx12_target_failure) {
+        for (int scenario = 0; scenario < 12; ++scenario) {
+            const int mode = scenario % 3 + 1;
+            const bool lost = (scenario / 3) % 2 != 0, in_frame = scenario >= 6;
+            const int passed = test_vk_target_failure
+                ? mare::engine::rhi::vulkan_target_creation_failure_probe(mode, lost, in_frame)
+                : mare::engine::rhi::dx12_target_creation_failure_probe(mode, lost, in_frame);
+            const int debug_errors = test_dx12_target_failure && std::getenv("MARE_DX12_DEBUG")
+                ? mare::engine::rhi::dx12_debug_errors() : 0;
+            rhi_shutdown();
+            const rhi_mem_t remaining = rhi_memory();
+            if (passed != 1 || debug_errors || remaining.textures || remaining.ntextures ||
+                remaining.targets || remaining.buffers || remaining.nbuffers ||
+                rhi_check_errors("target creation failure shutdown")) {
+                std::fprintf(stderr, "%s target creation stage %d, lost %d, frame %d failed\n",
+                             backend, mode, lost, in_frame);
+                return 1;
+            }
+            if (scenario < 11) rhi_init();
+        }
+        std::printf("%s: all 12 target creation failure/retry/cleanup scenarios passed\n", backend);
+        return 0;
+    }
 
     if (test_vk_geometry_reuse || test_dx12_geometry_reuse) {
         bool passed = true;

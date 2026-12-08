@@ -292,6 +292,7 @@ public:
     int viewport_probe(bool inject_present_failure = false);
     int resource_idle_failure_probe(int mode);
     int texture_device_lost_probe(int mode);
+    int target_creation_failure_probe(int mode, bool lost, bool in_frame);
     int viewport_failure_probe() {
         const size_t targets = offscreen_targets_.size();
         const int result = viewport_probe(true);
@@ -525,6 +526,8 @@ private:
     NativeGeometryReuse<GeometryBuffer> reusable_geometry_;
     unsigned long long geometry_buffer_allocations_ = 0;
     int inject_geometry_allocation_countdown_ = 0;
+    int inject_target_creation_stage_ = 0;
+    VkResult inject_target_creation_result_ = VK_SUCCESS;
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int inject_texture_allocation_failure_ = 0;
 #endif
@@ -876,9 +879,12 @@ rhi_target_t VulkanDevice::make_target(int w, int h, rhi_format_t format, bool w
     info.dependencyCount = 2;
     info.pDependencies = deps;
     for (uint32_t i = 0; i < count; ++i) attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    bool ok = vkCreateRenderPass(device_, &info, nullptr, &target.clear_pass) == VK_SUCCESS;
+    VkResult status = inject_target_creation_stage_ == 1 ? inject_target_creation_result_ :
+        vkCreateRenderPass(device_, &info, nullptr, &target.clear_pass);
     for (uint32_t i = 0; i < count; ++i) attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    if (ok) ok = vkCreateRenderPass(device_, &info, nullptr, &target.load_pass) == VK_SUCCESS;
+    if (status == VK_SUCCESS)
+        status = inject_target_creation_stage_ == 2 ? inject_target_creation_result_ :
+            vkCreateRenderPass(device_, &info, nullptr, &target.load_pass);
     VkFramebufferCreateInfo fb = {};
     fb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fb.renderPass = target.clear_pass;
@@ -887,9 +893,13 @@ rhi_target_t VulkanDevice::make_target(int w, int h, rhi_format_t format, bool w
     fb.width = (uint32_t)w;
     fb.height = (uint32_t)h;
     fb.layers = 1;
-    if (ok) ok = vkCreateFramebuffer(device_, &fb, nullptr, &target.framebuffer) == VK_SUCCESS;
-    if (!ok) {
-        LOG_ERROR("rhi", "vulkan: render target creation failed for %dx%d format %d", w, h, format);
+    if (status == VK_SUCCESS)
+        status = inject_target_creation_stage_ == 3 ? inject_target_creation_result_ :
+            vkCreateFramebuffer(device_, &fb, nullptr, &target.framebuffer);
+    if (status != VK_SUCCESS) {
+        note_device_lost("render target creation", status);
+        LOG_ERROR("rhi", "vulkan: render target creation failed for %dx%d format %d (%d)",
+                  w, h, format, (int)status);
         free_target(target);
         return {};
     }
@@ -3101,6 +3111,69 @@ int VulkanDevice::texture_device_lost_probe(int mode) {
     return 1;
 }
 
+int VulkanDevice::target_creation_failure_probe(int mode, bool lost, bool in_frame) {
+    if (!native_ready_ || frame_open_ || mode < 1 || mode > 3) return -1;
+    rhi_target_t retained = target_make(4, 4, RHI_FMT_RGBA8, 1);
+    if (!retained.fbo || check_errors("before target creation failure")) return 0;
+    if (in_frame) {
+        if (frame_begin(640, 360, 0, 0, 0) != RHI_FRAME_READY) return 0;
+        target_begin(&retained, 0.1f, 0.2f, 0.3f);
+    }
+    const rhi_mem_t before = memory();
+    const size_t targets = offscreen_targets_.size(), textures = textures_.size();
+    const unsigned active = active_target_;
+    inject_target_creation_stage_ = mode;
+    inject_target_creation_result_ = lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const rhi_target_t rejected = mode == 2 ? target_depth_make(8, 8) :
+        target_make(8, 8, RHI_FMT_RGBA8, 1);
+    inject_target_creation_stage_ = 0;
+    inject_target_creation_result_ = VK_SUCCESS;
+    const rhi_mem_t after = memory();
+    bool passed = !rejected.fbo && !rejected.color.id && !rejected.depth.id &&
+        offscreen_targets_.size() == targets && textures_.size() == textures &&
+        offscreen_targets_.count(retained.fbo) == 1 && active_target_ == active &&
+        before.textures == after.textures && before.ntextures == after.ntextures &&
+        before.targets == after.targets && before.buffers == after.buffers &&
+        before.nbuffers == after.nbuffers && check_errors("expected target creation failure") == 1;
+    if (lost) {
+        passed = passed && !ready_ && !native_ready_ && std::strstr(info(), "device lost");
+    } else {
+        passed = passed && ready_ && native_ready_;
+        rhi_target_t retry = mode == 2 ? target_depth_make(8, 8) :
+            target_make(8, 8, RHI_FMT_RGBA8, 1);
+        passed = passed && retry.fbo && active_target_ == active;
+        if (!in_frame && frame_begin(640, 360, 0, 0, 0) != RHI_FRAME_READY) passed = false;
+        if (passed) {
+            target_begin(&retry, 1, 0, 1);
+            target_begin(&retained, 0, 1, 0);
+        }
+        if (frame_open_ && frame_end() != RHI_FRAME_READY) passed = false;
+        if (passed) {
+            unsigned char rgba[4 * 4 * 4] = {};
+            passed = target_read_rgba8(&retained, rgba, sizeof rgba) == 1;
+            for (size_t i = 0; i < sizeof rgba; i += 4)
+                if (rgba[i] || rgba[i + 1] != 255 || rgba[i + 2] || rgba[i + 3] != 255) passed = false;
+            float depth[8 * 8] = {};
+            read_depth(&retry, depth);
+            for (float value : depth) if (value != 1.f) passed = false;
+            if (retry.color.id) {
+                unsigned char pixels[8 * 8 * 4] = {};
+                passed = target_read_rgba8(&retry, pixels, sizeof pixels) == 1 && passed;
+                for (size_t i = 0; i < sizeof pixels; i += 4)
+                    if (pixels[i] != 255 || pixels[i + 1] || pixels[i + 2] != 255 ||
+                        pixels[i + 3] != 255) passed = false;
+            }
+        }
+        if (retry.fbo) target_free(&retry);
+        target_free(&retained);
+        if (check_errors("target creation retry and cleanup")) passed = false;
+    }
+    if (!passed)
+        LOG_ERROR("rhi", "vulkan: target creation failure probe failed (stage %d, lost %d, frame %d)",
+                  mode, lost, in_frame);
+    return passed ? 1 : 0;
+}
+
 int VulkanDevice::resource_idle_failure_probe(int mode) {
     if (!native_ready_ || frame_open_ || mode < 0 || mode > 6) {
         LOG_ERROR("rhi", "vulkan: resource idle failure probe requires an idle device and valid mode");
@@ -4993,6 +5066,9 @@ int vulkan_resource_idle_failure_probe(int mode) {
 int vulkan_texture_device_lost_probe(int mode) {
     return static_cast<VulkanDevice &>(vulkan_device()).texture_device_lost_probe(mode);
 }
+int vulkan_target_creation_failure_probe(int mode, bool lost, bool in_frame) {
+    return static_cast<VulkanDevice &>(vulkan_device()).target_creation_failure_probe(mode, lost, in_frame);
+}
 int vulkan_swapchain_failure_probe() {
     return static_cast<VulkanDevice &>(vulkan_device()).swapchain_failure_probe();
 }
@@ -5112,6 +5188,7 @@ int vulkan_viewport_probe() { return -1; }
 int vulkan_viewport_failure_probe() { return -1; }
 int vulkan_resource_idle_failure_probe(int) { return -1; }
 int vulkan_texture_device_lost_probe(int) { return -1; }
+int vulkan_target_creation_failure_probe(int, bool, bool) { return -1; }
 int vulkan_swapchain_failure_probe() { return -1; }
 int vulkan_frame_failure_probe(int) { return -1; }
 int vulkan_ui_present_failure_probe() { return -1; }

@@ -578,6 +578,7 @@ public:
     int geometry_allocation_failure_probe();
     int dynamic_geometry_reuse_probe(bool free_in_frame);
     int texture_device_removed_probe();
+    int target_creation_failure_probe(int mode, bool lost, bool in_frame);
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int test_arm_geometry_allocation_failure(int countdown) {
         if (!native_ready_ || countdown < 1 || inject_geometry_allocation_countdown_) return 0;
@@ -756,6 +757,8 @@ private:
     NativeGeometryReuse<GeometryBuffer> reusable_geometry_;
     unsigned long long geometry_buffer_allocations_ = 0;
     int inject_geometry_allocation_countdown_ = 0;
+    int inject_target_heap_stage_ = 0;
+    HRESULT inject_target_heap_result_ = S_OK;
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int inject_texture_allocation_failure_ = 0;
 #endif
@@ -1906,16 +1909,25 @@ rhi_target_t Dx12Device::make_target(int w, int h, rhi_format_t format, bool wit
         if (target.handle.depth.id) textures_.at(target.handle.depth.id).shadow = depth_only;
     }
     bool ok = !with_depth || target.handle.depth.id;
+    HRESULT status = S_OK;
     D3D12_DESCRIPTOR_HEAP_DESC heap = {};
     heap.NumDescriptors = 1;
+    const auto make_heap = [&](int stage, ID3D12DescriptorHeap **out) {
+        status = inject_target_heap_stage_ == stage ? inject_target_heap_result_ :
+            device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(out));
+        if (SUCCEEDED(status) && !*out) status = E_FAIL;
+        return SUCCEEDED(status);
+    };
     if (ok && !depth_only) {
         Texture &color = textures_.at(target.handle.color.id);
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
         support.Format = color.format;
-        ok = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) &&
-             (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
+        status = device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support);
+        if (SUCCEEDED(status) && !(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+            status = E_NOTIMPL;
+        ok = SUCCEEDED(status);
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        if (ok) ok = SUCCEEDED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&target.rtv)));
+        if (ok) ok = make_heap(1, &target.rtv);
         if (ok) {
             D3D12_RENDER_TARGET_VIEW_DESC view = {};
             view.Format = color.format;
@@ -1925,7 +1937,7 @@ rhi_target_t Dx12Device::make_target(int w, int h, rhi_format_t format, bool wit
     }
     if (ok && with_depth) {
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-        ok = SUCCEEDED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&target.dsv)));
+        ok = make_heap(2, &target.dsv);
         if (ok) {
             D3D12_DEPTH_STENCIL_VIEW_DESC view = {};
             view.Format = DXGI_FORMAT_D32_FLOAT;
@@ -1937,10 +1949,12 @@ rhi_target_t Dx12Device::make_target(int w, int h, rhi_format_t format, bool wit
     if (ok && depth_only) {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
         support.Format = DXGI_FORMAT_R32_FLOAT;
-        ok = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) &&
-             (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON) != 0;
+        status = device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support);
+        if (SUCCEEDED(status) && !(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON))
+            status = E_NOTIMPL;
+        ok = SUCCEEDED(status);
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-        if (ok) ok = SUCCEEDED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&target.shadow_sampler)));
+        if (ok) ok = make_heap(3, &target.shadow_sampler);
         if (ok) {
             D3D12_SAMPLER_DESC sampler = {};
             sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
@@ -1952,7 +1966,12 @@ rhi_target_t Dx12Device::make_target(int w, int h, rhi_format_t format, bool wit
         }
     }
     if (!ok) {
-        LOG_ERROR("rhi", "dx12: render target creation failed for %dx%d format %d", w, h, format);
+        if (FAILED(status)) {
+            note_device_removed("render target creation failed", status);
+            LOG_ERROR("rhi", "dx12: render target creation failed for %dx%d format %d (HRESULT 0x%08lx)",
+                      w, h, format, static_cast<unsigned long>(status));
+        } else LOG_ERROR("rhi", "dx12: render target depth attachment creation failed for %dx%d format %d",
+                        w, h, format);
         if (target.rtv) target.rtv->Release();
         if (target.dsv) target.dsv->Release();
         if (target.shadow_sampler) target.shadow_sampler->Release();
@@ -3065,6 +3084,71 @@ int Dx12Device::texture_device_removed_probe() {
     return 1;
 }
 
+int Dx12Device::target_creation_failure_probe(int mode, bool lost, bool in_frame) {
+    if (!native_ready_ || frame_open_ || mode < 1 || mode > 3) return -1;
+    rhi_target_t retained = target_make(4, 4, RHI_FMT_RGBA8, 1);
+    if (!retained.fbo || check_errors("before target creation failure")) return 0;
+    if (in_frame) {
+        if (frame_begin(640, 360, 0, 0, 0) != RHI_FRAME_READY) return 0;
+        target_begin(&retained, 0.1f, 0.2f, 0.3f);
+    }
+    const rhi_mem_t before = memory();
+    const size_t targets = offscreen_targets_.size(), textures = textures_.size();
+    const unsigned active = active_target_;
+    inject_target_heap_stage_ = mode;
+    inject_target_heap_result_ = lost ? DXGI_ERROR_DEVICE_REMOVED : E_OUTOFMEMORY;
+    inject_device_removed_ = lost;
+    const rhi_target_t rejected = mode == 3 ? target_depth_make(8, 8) :
+        target_make(8, 8, RHI_FMT_RGBA8, 1);
+    inject_target_heap_stage_ = 0;
+    inject_target_heap_result_ = S_OK;
+    inject_device_removed_ = false;
+    const rhi_mem_t after = memory();
+    bool passed = !rejected.fbo && !rejected.color.id && !rejected.depth.id &&
+        offscreen_targets_.size() == targets && textures_.size() == textures &&
+        offscreen_targets_.count(retained.fbo) == 1 && active_target_ == active &&
+        before.textures == after.textures && before.ntextures == after.ntextures &&
+        before.targets == after.targets && before.buffers == after.buffers &&
+        before.nbuffers == after.nbuffers && check_errors("expected target creation failure") == 1;
+    if (lost) {
+        passed = passed && !native_ready_ && std::strstr(why_, "device removed reason");
+    } else {
+        passed = passed && native_ready_;
+        rhi_target_t retry = mode == 3 ? target_depth_make(8, 8) :
+            target_make(8, 8, RHI_FMT_RGBA8, 1);
+        passed = passed && retry.fbo && active_target_ == active;
+        if (!in_frame && frame_begin(640, 360, 0, 0, 0) != RHI_FRAME_READY) passed = false;
+        if (passed) {
+            target_begin(&retry, 1, 0, 1);
+            target_begin(&retained, 0, 1, 0);
+        }
+        if (frame_open_ && frame_end() != RHI_FRAME_READY) passed = false;
+        if (passed) {
+            unsigned char rgba[4 * 4 * 4] = {};
+            passed = target_read_rgba8(&retained, rgba, sizeof rgba) == 1;
+            for (size_t i = 0; i < sizeof rgba; i += 4)
+                if (rgba[i] || rgba[i + 1] != 255 || rgba[i + 2] || rgba[i + 3] != 255) passed = false;
+            float depth[8 * 8] = {};
+            read_depth(&retry, depth);
+            for (float value : depth) if (value != 1.f) passed = false;
+            if (retry.color.id) {
+                unsigned char pixels[8 * 8 * 4] = {};
+                passed = target_read_rgba8(&retry, pixels, sizeof pixels) == 1 && passed;
+                for (size_t i = 0; i < sizeof pixels; i += 4)
+                    if (pixels[i] != 255 || pixels[i + 1] || pixels[i + 2] != 255 ||
+                        pixels[i + 3] != 255) passed = false;
+            }
+        }
+        if (retry.fbo) target_free(&retry);
+        target_free(&retained);
+        if (check_errors("target creation retry and cleanup")) passed = false;
+    }
+    if (!passed)
+        LOG_ERROR("rhi", "dx12: target creation failure probe failed (stage %d, lost %d, frame %d)",
+                  mode, lost, in_frame);
+    return passed ? 1 : 0;
+}
+
 rhi_geometry_t Dx12Device::geometry_make(const rhi_layout_t *layout, const void *verts, int nverts,
                                          const unsigned *indices, int nindices) {
     NativeGeometryLayout saved_layout;
@@ -3890,6 +3974,14 @@ int dx12_texture_device_removed_probe() {
 #ifdef MARE_DX12_HEADERS
     return static_cast<Dx12Device &>(dx12_device()).texture_device_removed_probe();
 #else
+    return -1;
+#endif
+}
+int dx12_target_creation_failure_probe(int mode, bool lost, bool in_frame) {
+#ifdef MARE_DX12_HEADERS
+    return static_cast<Dx12Device &>(dx12_device()).target_creation_failure_probe(mode, lost, in_frame);
+#else
+    (void)mode; (void)lost; (void)in_frame;
     return -1;
 #endif
 }
