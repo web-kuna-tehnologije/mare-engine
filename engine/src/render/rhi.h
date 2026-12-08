@@ -92,7 +92,7 @@ rhi_frame_result_t rhi_frame_begin(int w, int h, float r, float g, float b);
 // was deferred; ERROR means native submission, presentation, or recovery failed.
 // Platform-owned swaps (e.g. GL) happen separately and are not reported here.
 rhi_frame_result_t rhi_frame_end(void);
-rhi_target_t rhi_target_make(int w, int h, rhi_format_t color_fmt, int with_depth);  // fatal if incomplete
+rhi_target_t rhi_target_make(int w, int h, rhi_format_t color_fmt, int with_depth);  // invalid handle on failure
 rhi_target_t rhi_target_depth_make(int w, int h);                // depth-only target (shadow maps)
 void rhi_viewport(int x, int y, int w, int h);                   // sub-rect of the bound target (shadow atlas tiles)
 // 0.23.8: scissor, in the bound target's pixels with the origin bottom-left (the UI clips its

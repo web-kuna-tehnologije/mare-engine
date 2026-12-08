@@ -49,6 +49,18 @@ public:
         glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_alignment_);
     }
 };
+class FramebufferBindingScope {
+    GLint draw_ = 0, read_ = 0;
+public:
+    FramebufferBindingScope() {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_);
+    }
+    ~FramebufferBindingScope() {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw_);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_);
+    }
+};
 }
 
 // Anisotropic filtering (DESIGN_VISUAL.md step 2). Everything in this game is seen at a
@@ -191,40 +203,72 @@ void mem_reclassify_as_target(size_t bytes, int ntex) {
     rhi_mem.targets  += bytes;
 }
 
-rhi_target_t target_make(int w, int h, rhi_format_t color_fmt, int with_depth) {
-    // a minimised window reports 0x0 for a frame or two; a 0x0 attachment is an incomplete
-    // framebuffer and was a FATAL (0.22.5) - clamp, the frame is thrown away anyway
+rhi_target_t make_target(int w, int h, rhi_format_t color_fmt, bool with_depth, bool depth_only) {
+    texture_collect_errors("before render target creation");
     if (w < 1) w = 1; if (h < 1) h = 1;
+    const size_t bpp = depth_only ? 4 : format_bpp(color_fmt) + (with_depth ? 4 : 0);
+    if ((!depth_only && color_fmt != RHI_FMT_RGBA8 && color_fmt != RHI_FMT_SRGB8_A8 &&
+         color_fmt != RHI_FMT_RGB8 && color_fmt != RHI_FMT_SRGB8 &&
+         color_fmt != RHI_FMT_R32F && color_fmt != RHI_FMT_RGBA16F) ||
+        (size_t)w > std::numeric_limits<size_t>::max() / bpp / (size_t)h) {
+        LOG_ERROR("rhi", "GL: invalid render target format or dimensions (%dx%d format %d)", w, h, color_fmt);
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return {};
+    }
+    FramebufferBindingScope binding;
     rhi_target_t t = { .w = w, .h = h };
-    t.color = texture_make(w, h, color_fmt, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, 0);
-    if (with_depth) t.depth = texture_make(w, h, RHI_FMT_DEPTH24, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, 0);
-    glGenFramebuffers(1, &t.fbo); glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.color.id, 0);
-    if (with_depth) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t.depth.id, 0);
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE) LOG_FATAL("rhi", "render target %dx%d fmt %d incomplete: 0x%04x", w, h, color_fmt, (unsigned)st);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    mem_reclassify_as_target((size_t)w * h * (format_bpp(color_fmt) + (with_depth ? 4 : 0)), with_depth ? 2 : 1);
+    const auto discard = [&] {
+        if (t.fbo) glDeleteFramebuffers(1, &t.fbo);
+        texture_destroy(&t.color);
+        texture_destroy(&t.depth);
+        texture_collect_errors("failed render target cleanup");
+    };
+    if (!depth_only) {
+        t.color = texture_make(w, h, color_fmt, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, nullptr);
+        if (!t.color.id) { discard(); return {}; }
+    }
+    if (with_depth) {
+        t.depth = texture_make(w, h, RHI_FMT_DEPTH24,
+                              depth_only ? RHI_FILTER_LINEAR : RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, nullptr);
+        if (!t.depth.id) { discard(); return {}; }
+    }
+    if (depth_only) {
+        TextureBindingScope texture_binding;
+        glBindTexture(GL_TEXTURE_2D, t.depth.id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    }
+    int errors = texture_collect_errors("render target attachment parameters");
+    if (!errors) {
+        glGenFramebuffers(1, &t.fbo);
+        errors += texture_collect_errors("render target framebuffer name");
+    }
+    if (!errors && t.fbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        if (t.color.id)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.color.id, 0);
+        if (t.depth.id)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t.depth.id, 0);
+        if (depth_only) { glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE); }
+        errors += texture_collect_errors("render target attachments");
+    }
+    GLenum status = t.fbo && !errors ? glCheckFramebufferStatus(GL_FRAMEBUFFER) : 0;
+    errors += texture_collect_errors("render target completeness");
+    if (errors || !t.fbo || status != GL_FRAMEBUFFER_COMPLETE) {
+        if (!errors && pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        LOG_ERROR("rhi", "GL: render target %dx%d format %d creation failed (framebuffer 0x%04x)",
+                  w, h, color_fmt, (unsigned)status);
+        discard();
+        return {};
+    }
+    mem_reclassify_as_target((size_t)w * h * bpp, depth_only ? 1 : with_depth ? 2 : 1);
     return t;
 }
+rhi_target_t target_make(int w, int h, rhi_format_t color_fmt, int with_depth) {
+    return make_target(w, h, color_fmt, with_depth != 0, false);
+}
 rhi_target_t target_depth_make(int w, int h) {
-    if (w < 1) w = 1; if (h < 1) h = 1;
-    rhi_target_t t = { .w = w, .h = h };
-    // LINEAR + compare mode = hardware PCF: each tap of the shadow lookup is a bilinear-filtered
-    // depth comparison (sampler2DShadow), so shadow edges are smooth instead of stair-stepped
-    t.depth = texture_make(w, h, RHI_FMT_DEPTH24, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, 0);
-    glBindTexture(GL_TEXTURE_2D, t.depth.id);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glGenFramebuffers(1, &t.fbo); glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t.depth.id, 0);
-    glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE);               // depth only: no colour attachment
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE) LOG_FATAL("rhi", "depth target %dx%d incomplete: 0x%04x", w, h, (unsigned)st);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    mem_reclassify_as_target((size_t)w * h * 4, 1);
-    return t;
+    return make_target(w, h, RHI_FMT_DEPTH24, true, true);
 }
 void target_clear_depth(const rhi_target_t *t) {
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
