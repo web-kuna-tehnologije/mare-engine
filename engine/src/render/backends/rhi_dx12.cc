@@ -66,7 +66,7 @@ class Dx12Device final : public UnsupportedDevice {
 public:
     const char *backend_name() override { return "dx12"; }
     int tessellation_supported() override {
-        return native_ready_ && native_game_tessellation_test_enabled();
+        return native_ready_ && native_game_tessellation_test_enabled() && tessellation_driver_ok();
     }
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
     // Full game renderer: every game pass has a native pipeline and device recovery covers all owners.
@@ -543,6 +543,29 @@ public:
         }
         return 1;
     }
+    // A real removal, not a simulated one: ID3D12Device5::RemoveDevice puts the device in the
+    // removed state the way a driver reset or TDR does; the next fence wait sees it.
+    int real_device_removal_probe() {
+        if (!native_ready_ || frame_open_ || !device_ || !fence_) {
+            LOG_ERROR("rhi", "dx12: real device removal requires an idle initialized device");
+            return -1;
+        }
+        ID3D12Device5 *device5 = nullptr;
+        if (FAILED(device_->QueryInterface(IID_PPV_ARGS(&device5))) || !device5) {
+            LOG_ERROR("rhi", "dx12: ID3D12Device5 unavailable; cannot remove the device");
+            return 0;
+        }
+        device5->RemoveDevice();
+        device5->Release();
+        const HRESULT reason = device_->GetDeviceRemovedReason();
+        LOG_INFO("rhi", "dx12: device removed for real (reason 0x%08lx)", static_cast<unsigned long>(reason));
+        const bool ok = wait_fence(fence_value_ + 1);
+        if (ok || !device_lost()) {
+            LOG_ERROR("rhi", "dx12: real device removal was not observed");
+            return 0;
+        }
+        return 1;
+    }
     int shadow_wait_failure_probe() {
         const size_t before = failed_submission_objects_.size();
         const int result = shadow_sampler_probe(true);
@@ -833,6 +856,16 @@ private:
     unsigned long long present_count_ = 0;
     char why_[192] = "native HWND/HINSTANCE not supplied";
     char adapter_[160] = "";
+    unsigned adapter_vendor_ = 0;
+    // Driver workaround: on Intel GPUs the DX12 hull/domain path draws the tessellated sea and
+    // terrain wrong (flat, misplaced; no debug-layer message) while the same shaders are right on
+    // NVIDIA and on Intel through Vulkan. Tessellation stays off there unless
+    // MARE_DX12_INTEL_TESSELLATION=1; the untessellated passes draw correctly.
+    bool tessellation_driver_ok() const {
+        if (adapter_vendor_ != 0x8086) return true;
+        const char *force = std::getenv("MARE_DX12_INTEL_TESSELLATION");
+        return force && !std::strcmp(force, "1");
+    }
     bool memory_trace_ = false;
     double memory_trace_next_ = 0.0;
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
@@ -1442,6 +1475,7 @@ private:
             if (device_) {
                 adapter_obj_ = candidate;
                 WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapter_, (int)sizeof adapter_, nullptr, nullptr);
+                adapter_vendor_ = desc.VendorId;
                 break;
             }
             candidate->Release();
@@ -1566,6 +1600,8 @@ private:
         snprintf(why_, sizeof why_, "ready");
         LOG_INFO("rhi", "dx12: native swapchain triangle pass ready on %s (%ux%u)%s",
                  adapter_, width_, height_, native_scope_suffix());
+        if (!tessellation_driver_ok())
+            LOG_WARN("rhi", "dx12: tessellation off on this Intel GPU (driver workaround; MARE_DX12_INTEL_TESSELLATION=1 forces it)");
     }
 };
 
@@ -4822,6 +4858,13 @@ int dx12_shadow_sampler_probe() {
 int dx12_present_failure_probe() {
 #ifdef MARE_DX12_HEADERS
     return static_cast<Dx12Device &>(dx12_device()).present_failure_probe();
+#else
+    return -1;
+#endif
+}
+int dx12_real_device_removal_probe() {
+#ifdef MARE_DX12_HEADERS
+    return static_cast<Dx12Device &>(dx12_device()).real_device_removal_probe();
 #else
     return -1;
 #endif

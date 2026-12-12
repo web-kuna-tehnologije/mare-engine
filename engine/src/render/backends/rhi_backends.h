@@ -69,6 +69,7 @@ int dx12_backbuffer_wait_failure_probe(); // simulated device removal during pro
 int dx12_geometry_signal_failure_probe();
 int dx12_present_failure_probe();     // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int dx12_device_removed_failure_probe(); // simulated fence removal and reason reporting
+int dx12_real_device_removal_probe();    // ID3D12Device5::RemoveDevice: a real removal, then the fence wait
 int dx12_texture_device_removed_probe(); // simulated committed-resource allocation removal
 int vulkan_target_creation_failure_probe(int mode, bool lost, bool in_frame);
 int dx12_target_creation_failure_probe(int mode, bool lost, bool in_frame);
