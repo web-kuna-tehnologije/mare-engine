@@ -36,6 +36,8 @@ void dd_aabb(vec3 lo, vec3 hi, const dd_opts &o = dd_opts());
 // of this tree uses (what a shader receives as u_vp). Safe to call with nothing queued.
 void dd_flush(const mat44 &vp);
 void dd_shutdown();
+// Recovery retains pending CPU batches; GPU objects are recreated lazily.
+bool dd_release_for_recovery();
 int  dd_lines_queued();
 
 }  // namespace mare::render

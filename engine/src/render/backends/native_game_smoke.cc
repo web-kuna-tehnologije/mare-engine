@@ -1958,12 +1958,16 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
         no_wake, wake_cpu, wake_target, wake_reslot, wake_reversed,
         surface_plain, surface_wake_cpu, surface_wake_target,
         refract_cpu, refract_target, refract_color_target, refract_depth_target,
-        world_cpu, world_target, displacement_off, displacement_on, displacement_missing, displacement_target
+        world_cpu, world_target, displacement_off, displacement_on, displacement_missing, displacement_target,
+        map_normal, map_normal_fast, map_depth, map_depth_fast, map_thematic, map_thematic_fast,
+        map_debug, map_debug_fast
     };
     const char *names[] = {"no-wake", "wake-cpu", "wake-target", "wake-reslot", "wake-reversed",
                            "surface-plain", "surface-wake-cpu", "surface-wake-target", "refract-cpu", "refract-target",
                            "refract-color-target", "refract-depth-target", "world-cpu", "world-target",
-                           "displacement-off", "displacement-on", "displacement-missing", "displacement-target"};
+                           "displacement-off", "displacement-on", "displacement-missing", "displacement-target",
+                           "map-normal", "map-normal-fast", "map-depth", "map-depth-fast",
+                           "map-thematic", "map-thematic-fast", "map-debug", "map-debug-fast"};
     const rhi_attr_t attrs[] = {{"a_pos", 0, 2, 0, 0}};
     const rhi_layout_t layout = {attrs, 1, {2 * (int)sizeof(float), 0}};
     const char *uniforms[] = {"u_vp", "u_center", "u_detail", "u_wake", "u_wake_rect",
@@ -2050,6 +2054,12 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
                   y < wake_size / 2 ? -0.5f : -1.5f);
     rhi_texture_t world_height = rhi_texture_make(wake_size, wake_size, RHI_FMT_R32F, RHI_FILTER_LINEAR,
                                                   RHI_WRAP_CLAMP, height_data.data());
+    std::vector<float> map_height_data = height_data;
+    for (int y = 3 * wake_size / 4; y < wake_size; ++y)
+        std::fill(map_height_data.begin() + (size_t)y * wake_size,
+                  map_height_data.begin() + (size_t)(y + 1) * wake_size, 0.8f);
+    rhi_texture_t map_height = rhi_texture_make(wake_size, wake_size, RHI_FMT_R32F, RHI_FILTER_LINEAR,
+                                                RHI_WRAP_CLAMP, map_height_data.data());
     rhi_target_t world_height_map = rhi_target_make(wake_size, wake_size, RHI_FMT_R32F, 0);
     const unsigned char normal_pixel[] = {128, 128, 255, 255};
     rhi_texture_t fallback = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_LINEAR,
@@ -2063,7 +2073,7 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
     bool ok = check(detail_pipeline.id && world_pipeline.id && geometry.vao && (!tessellated || patches.vao) &&
                     wake.id && reversed.id && wake_map.fbo &&
                     scene.id && scene_depth.id && scene_map.fbo && depth_map.fbo && heightmap.id &&
-                    world_height.id && world_height_map.fbo && fallback.id && shadow.fbo && scratch.fbo &&
+                    world_height.id && map_height.id && world_height_map.fbo && fallback.id && shadow.fbo && scratch.fbo &&
                     std::all_of(outputs.begin(), outputs.end(), [](const rhi_target_t &t) { return t.fbo != 0; }),
                     "sea-detail resources were not created");
     if (ok) ok = check(rhi_frame_begin(window_w, window_h, 0, 0, 0) == RHI_FRAME_READY,
@@ -2077,8 +2087,9 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
         const float ship[] = {0, 0, 0, 0};
         const float ship_length[] = {1.3f}, ship_beam[] = {0.8f};
         for (size_t mode = 0; mode < outputs.size(); ++mode) {
-            const bool world = mode == world_cpu || mode == world_target;
-            const bool displacement = mode >= displacement_off;
+            const bool map = mode >= map_normal;
+            const bool world = mode == world_cpu || mode == world_target || map;
+            const bool displacement = mode >= displacement_off && mode <= displacement_target;
             rhi_pipeline_t &pipeline = world ? world_pipeline : detail_pipeline;
             const bool has_wake = (mode >= wake_cpu && mode <= wake_reversed) ||
                                   mode == surface_wake_cpu || mode == surface_wake_target;
@@ -2120,7 +2131,10 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
             rhi_set_f3(rhi_uniform(&pipeline, "u_cam_up"), 0, 0, 1);
             rhi_set_f3(rhi_uniform(&pipeline, "u_sky"), 0.6f, 0.7f, 0.8f);
             rhi_set_f1(rhi_uniform(&pipeline, "u_mapness"), world ? 1.f : 0.f);
-            rhi_set_f4(rhi_uniform(&pipeline, "u_hole"), 0, 0, 0.3f, world ? 1.f : 0.f);
+            rhi_set_f1(rhi_uniform(&pipeline, "u_map_fast"), map && (mode - map_normal) % 2 ? 1.f : 0.f);
+            rhi_set_i1(rhi_uniform(&pipeline, "u_mapmode"), map && mode >= map_depth && mode < map_debug
+                       ? (mode >= map_thematic ? 2 : 1) : 0);
+            rhi_set_f4(rhi_uniform(&pipeline, "u_hole"), 0, 0, 0.3f, world && !map ? 1.f : 0.f);
             rhi_set_f3(rhi_uniform(&pipeline, "u_sun"), 0.3f, 0.85f, 0.4f);
             rhi_set_f3(rhi_uniform(&pipeline, "u_suncol"), 0.8f, 0.8f, 0.8f);
             rhi_set_f3(rhi_uniform(&pipeline, "u_ambsky"), 0.4f, 0.45f, 0.5f);
@@ -2131,9 +2145,11 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
             rhi_set_f1(rhi_uniform(&pipeline, "u_foam"), mode >= surface_plain ? 1.f : 0.f);
             rhi_set_f2(rhi_uniform(&pipeline, "u_zrange"), 0.1f, 100);
             rhi_set_f2(rhi_uniform(&pipeline, "u_scene_size"), width, height);
-            rhi_set_f1(rhi_uniform(&pipeline, "u_sea_debug"), mode < surface_plain || world || displacement ? 1.f : 0.f);
+            rhi_set_f1(rhi_uniform(&pipeline, "u_sea_debug"),
+                       map ? (mode >= map_debug ? 1.f : 0.f) :
+                       (mode < surface_plain || world || displacement ? 1.f : 0.f));
             rhi_set_i1(rhi_uniform(&pipeline, "u_hm"), 0);
-            rhi_texture_bind(0, mode == world_target ? &world_height_map.color :
+            rhi_texture_bind(0, map ? &map_height : mode == world_target ? &world_height_map.color :
                                 world ? &world_height : &heightmap);
             rhi_set_i1(rhi_uniform(&pipeline, "u_waves"), 1); rhi_texture_bind(1, &fallback);
             rhi_set_i1(rhi_uniform(&pipeline, "u_albedo"), 2); rhi_texture_bind(2, &fallback);
@@ -2194,6 +2210,7 @@ bool render_sea_detail(const char *backend, const std::string &prefix, rhi_pipel
     if (shadow.fbo) rhi_target_free(&shadow);
     if (fallback.id) rhi_texture_destroy(&fallback);
     if (world_height_map.fbo) rhi_target_free(&world_height_map);
+    if (map_height.id) rhi_texture_destroy(&map_height);
     if (world_height.id) rhi_texture_destroy(&world_height);
     if (heightmap.id) rhi_texture_destroy(&heightmap);
     if (depth_map.fbo) rhi_target_free(&depth_map);
@@ -3318,8 +3335,8 @@ int main(int argc, char **argv) {
     }
     rhi_set_native_window(window->native_window_handle(), window->native_instance_handle());
     rhi_init();
-    bool ok = check(rhi_gameplay_supported() == (!std::strcmp(backend, "gl") ? 1 : 0),
-                    "experimental wake pass must not imply complete gameplay support");
+    bool ok = check(rhi_gameplay_supported() == 1,
+                    "a backend built with every native game pass must report full gameplay support");
     const rhi_attr_t attrs[] = {{"a_pos", 0, 2, 0, 0}};
     const rhi_layout_t layout = {attrs, 1, {2 * (int)sizeof(float), 0}};
     if (argc == 4 && !std::strcmp(argv[3], "--tessellation-only")) {
@@ -3475,7 +3492,8 @@ int main(int argc, char **argv) {
         ok = check(mare::engine::rhi::vulkan_shutdown_wait_failure_probe() == 1 &&
                    rhi_check_errors("expected Vulkan probe shutdown failure") == 1,
                    "Vulkan failed shutdown did not retain the probe") && ok;
-        rhi_shutdown();
+        if (ok) ok = check(rhi_shutdown_checked() != 0, "Vulkan probe shutdown retry failed");
+        else rhi_shutdown();
         if (ok) {
             rhi_init();
             ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
@@ -3488,7 +3506,8 @@ int main(int argc, char **argv) {
                        rhi_check_errors("expected Vulkan probe wait shutdown failure") == 1,
                        "Vulkan failed shutdown did not retain the submitted probe") && ok;
         }
-        rhi_shutdown();
+        if (ok) ok = check(rhi_shutdown_checked() != 0, "Vulkan probe wait shutdown retry failed");
+        else rhi_shutdown();
         if (ok) {
             rhi_init();
             ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
@@ -3520,7 +3539,8 @@ int main(int argc, char **argv) {
                        rhi_check_errors("expected probe shutdown failure") == 1,
                        "DX12 failed shutdown did not retain the probe") && ok;
         }
-        rhi_shutdown();
+        if (ok) ok = check(rhi_shutdown_checked() != 0, "DX12 probe shutdown retry failed");
+        else rhi_shutdown();
         if (ok) {
             rhi_init();
             ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&
@@ -3539,7 +3559,8 @@ int main(int argc, char **argv) {
                        rhi_check_errors("expected probe wait shutdown failure") == 1,
                        "DX12 failed shutdown did not retain the submitted probe") && ok;
         }
-        rhi_shutdown();
+        if (ok) ok = check(rhi_shutdown_checked() != 0, "DX12 probe wait shutdown retry failed");
+        else rhi_shutdown();
         if (ok) {
             rhi_init();
             ok = check(rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY &&

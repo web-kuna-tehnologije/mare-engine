@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <vector>
 
 namespace mare { namespace engine { namespace rhi {
@@ -37,17 +39,53 @@ inline void target_depth_to_float(float *dst, const uint32_t *src, int width, in
         depth_to_float(dst + (size_t)row * width, src + (size_t)(height - row - 1) * width, (size_t)width);
 }
 
-inline const void *texture_upload_origin(bool framebuffer_origin, int texture_height, int &y,
-                                         int width, int height, size_t pixel_bytes, const void *data,
-                                         std::vector<unsigned char> &reversed) {
-    if (!framebuffer_origin) return data;
+inline bool texture_buffer_bytes(int width, int height, size_t pixel_bytes, size_t &bytes) {
+    if (width <= 0 || height <= 0 || pixel_bytes == 0 ||
+        (size_t)width > std::numeric_limits<size_t>::max() / pixel_bytes) return false;
     const size_t row_bytes = (size_t)width * pixel_bytes;
-    reversed.resize(row_bytes * (size_t)height);
+    if ((size_t)height > std::numeric_limits<size_t>::max() / row_bytes) return false;
+    bytes = row_bytes * (size_t)height;
+    return true;
+}
+
+template <typename T, typename Allocator>
+inline bool texture_reserve_additional(std::vector<T, Allocator> &buffer, size_t count, bool inject_failure = false) {
+    if (count > buffer.max_size() - buffer.size()) return false;
+    try {
+        if (inject_failure) throw std::bad_alloc();
+        buffer.reserve(buffer.size() + count);
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+template <typename Allocator>
+inline bool texture_resize_buffer(std::vector<unsigned char, Allocator> &buffer, size_t bytes) {
+    if (bytes > buffer.max_size()) return false;
+    try {
+        buffer.resize(bytes);
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+template <typename Allocator>
+inline bool texture_upload_origin(bool framebuffer_origin, int texture_height, int &y,
+                                  int width, int height, size_t pixel_bytes, const void *&data,
+                                  std::vector<unsigned char, Allocator> &reversed) {
+    if (!framebuffer_origin) return true;
+    size_t bytes = 0;
+    if (!texture_buffer_bytes(width, height, pixel_bytes, bytes) ||
+        !texture_resize_buffer(reversed, bytes)) return false;
+    const size_t row_bytes = (size_t)width * pixel_bytes;
     for (int row = 0; row < height; ++row)
         std::memcpy(reversed.data() + (size_t)row * row_bytes,
                     (const unsigned char *)data + (size_t)(height - row - 1) * row_bytes, row_bytes);
     y = texture_height - y - height;
-    return reversed.data();
+    data = reversed.data();
+    return true;
 }
 
 inline void texture_upload_row(unsigned char *dst, const unsigned char *src,

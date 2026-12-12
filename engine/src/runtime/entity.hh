@@ -5,7 +5,7 @@
 //   on_load_async()   worker pool (DECODE lane): parsing, decoding, mesh building - no GL
 //   on_load()         main/GL thread, after on_load_async finished: GPU uploads, pipelines
 //   on_update(ctx)    once per frame in the entity's phase; registration order within a phase
-//   on_render(ctx)    main/GL thread only, in the entity's phase of the render
+//   on_render(ctx)    main/GL thread only, in the entity's render phase
 //   on_unload()       main thread, reverse registration order: release GPU and CPU resources
 //
 // Update threading: UpdatePolicy::MainThread (the default) entities run serially in
@@ -52,6 +52,7 @@ public:
 
     const char  *name() const { return name_; }
     Phase        phase() const { return phase_; }
+    virtual Phase render_phase() const { return phase_; }
     UpdatePolicy update_policy() const { return policy_; }
     bool         loaded() const { return loaded_; }
 

@@ -82,8 +82,9 @@ EngineContext::EngineContext(const EngineConfig &cfg) : cfg_(cfg) {
 }
 
 EngineContext::~EngineContext() {
-    // Reverse of construction: entities first (they hold GPU and asset handles), then the pool
-    // joins while logging still works, then the assets' CPU copies go, then the run file closes
+    // Stop the pool while scene, entities and assets still exist; callers must stop external
+    // producers and keep any graphics context used by jobs alive until the pool is stopped.
+    // Then destroy the entities and assets, and finally close the run file
     // with its summary. Each subsystem is un-currented before it is destroyed, so nothing can
     // reach a half-torn-down engine through instance(). 0.23.12: a context tears itself down
     // AS the current one (asset_unload_all and the logging below resolve through the faces),
@@ -95,13 +96,12 @@ EngineContext::~EngineContext() {
     if (!prev && !g_alive.empty()) prev = g_alive.back();
     if (g_current != this) bind_current();
     core::services_set_strict(false);
+    jobs_->stop();
     scene_set_current(nullptr);           // 0.23.8: the scene goes with its context
     scene_.reset();
     modules_.reset();                     // before the entities: a module may hold one
     EntityManager::set_current(nullptr);
     entities_.reset();
-
-    jobs_->stop();
 
     if (stores_opened_) asset_unload_all();
     assets::registry_set_current(nullptr);

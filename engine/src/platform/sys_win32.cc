@@ -36,8 +36,25 @@ double wall_seconds() {
     return t / 1e7 - 11644473600.0;   // 100 ns ticks since 1601 -> seconds since 1970
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+// sleep_for rounds up to the system timer tick (15.6 ms unless something in the process raised
+// the resolution), so a 60 fps cap asking for ~13 ms slept 15.6 or 31 ms and GL settled at
+// ~30 ms frames. A high-resolution waitable timer (Windows 10 1803+) wakes within ~0.5 ms;
+// older systems keep sleep_for.
 void sleep_seconds(double s) {
-    if (s > 0) std::this_thread::sleep_for(std::chrono::duration<double>(s));
+    if (s <= 0) return;
+    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(s * 1e7);          // relative, in 100 ns units
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
+            WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
+            return;
+    }
+    std::this_thread::sleep_for(std::chrono::duration<double>(s));
 }
 
 bool make_directory(const char *path) {

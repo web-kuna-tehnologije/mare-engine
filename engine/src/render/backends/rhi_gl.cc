@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <climits>
 #include <limits>
+#include <new>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -78,7 +80,13 @@ public:
 #endif
 #define RHI_ANISO_TRACK 128
 #define RHI_GPU_LAG 4
-struct gpu_scope_t { const char *name; unsigned q[RHI_GPU_LAG]; int issued[RHI_GPU_LAG]; float ms; };
+struct gpu_scope_t {
+    std::string name;
+    unsigned q[RHI_GPU_LAG] = {};
+    int issued[RHI_GPU_LAG] = {};
+    uint64_t serial[RHI_GPU_LAG] = {}, latest = 0;
+    float ms = 0;
+};
 
 class GlDevice : public rhi::Device {
 public:
@@ -97,10 +105,55 @@ public:
     int rhi_bound_lines = 0;         // the bound pipeline takes a line list (a geometry stage expands it)
     rhi_stats_t rhi_stats = {};
     gpu_scope_t gpu_scopes[RHI_GPU_SCOPES] = {};
-    int gpu_nscopes = 0, gpu_frame = 0, gpu_open = -1, gpu_supported = -1;
+    int gpu_nscopes = 0, gpu_open = -1, gpu_supported = -1;
+    int tess_supported = -1, geometry_supported = -1;
+    unsigned gpu_frame = 0, gpu_open_slot = 0;
+    uint64_t gpu_serial = 0;
     int occq_target = 0;
     bool frame_open = false;
-    int pending_texture_errors = 0;
+    bool context_lost = false;
+    bool reset_supported = false;
+    int     pending_texture_errors = 0;
+    int pending_gpu_errors = 0;
+    bool recovery_supported() override { return reset_supported; }
+    bool probe_reset_support() {
+        if (!glGetGraphicsResetStatus || !glGetIntegerv || !glGetError) return false;
+        if (!release_errors("before checking GL reset support")) return false;
+        GLint strategy = 0;
+        glGetIntegerv(GL_RESET_NOTIFICATION_STRATEGY, &strategy);
+        return release_errors("checking GL reset support") && strategy == GL_LOSE_CONTEXT_ON_RESET;
+    }
+    bool device_lost() override {
+        if (!context_lost && glGetGraphicsResetStatus &&
+            glGetGraphicsResetStatus() != GL_NO_ERROR) {
+            context_lost = true;
+            LOG_ERROR("rhi", "GL: graphics context reset detected");
+        }
+        return context_lost;
+    }
+    bool init_checked() override {
+        if (!glGetString || !glGetString(GL_VERSION)) {
+            LOG_ERROR("rhi", "GL: no current context during checked initialization");
+            return false;
+        }
+        context_lost = false;
+        if (!probe_reset_support()) {
+            LOG_ERROR("rhi", "GL: replacement context cannot report graphics resets");
+            return false;
+        }
+        if (device_lost()) return false;
+        init();
+        return !device_lost();
+    }
+    bool release_errors(const char *where) {
+        GLenum error;
+        bool ok = true;
+        for (int i = 0; i < 8 && (error = glGetError()) != GL_NO_ERROR; ++i) {
+            LOG_ERROR("rhi", "GL: error 0x%04x %s", (unsigned)error, where);
+            ok = false;
+        }
+        return ok;
+    }
 
     float anisotropy() { return rhi_aniso; }
     float anisotropy_max() { return rhi_aniso_max; }
@@ -117,8 +170,10 @@ public:
 void init() {
     frame_open = false;
     pending_texture_errors = 0;
+    pending_gpu_errors = 0;
     // context is created by v3's app_create; query what the driver offers
-    while (glGetError()) {}
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
+    reset_supported = probe_reset_support();
     GLfloat m = 0; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &m);
     if (glGetError() || m < 2.f) { rhi_aniso_max = rhi_aniso = 1.f; LOG_WARN("gpu", "anisotropic filtering unsupported: textures stay trilinear"); return; }
     rhi_aniso_max = m; rhi_aniso = m;
@@ -134,6 +189,8 @@ const char *info() {
 int check_errors(const char *where) {
     int n = pending_texture_errors;
     pending_texture_errors = 0;
+    n = n > INT_MAX - pending_gpu_errors ? INT_MAX : n + pending_gpu_errors;
+    pending_gpu_errors = 0;
     GLenum e;
     int drained = 0;
     while (drained < 8 && (e = glGetError()) != GL_NO_ERROR) {
@@ -160,6 +217,7 @@ rhi_frame_result_t frame_begin(int w, int h, float r, float g, float b) override
         LOG_ERROR("rhi", "GL: frame_begin called before frame_end");
         return RHI_FRAME_ERROR;
     }
+    if (device_lost()) return RHI_FRAME_ERROR;
     if (w <= 0 || h <= 0) return RHI_FRAME_SKIPPED;
     frame_open = true;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -174,6 +232,12 @@ rhi_frame_result_t frame_end() override {
         LOG_ERROR("rhi", "GL: frame_end called without an open frame");
         return RHI_FRAME_ERROR;
     }
+    if (device_lost()) { frame_open = false; return RHI_FRAME_ERROR; }
+    if (gpu_open >= 0) {
+        LOG_ERROR("rhi", "GL: frame_end called with an open GPU scope");
+        if (pending_gpu_errors < INT_MAX) ++pending_gpu_errors;
+        return RHI_FRAME_ERROR;
+    }
     frame_open = false;
     return RHI_FRAME_READY;
 }
@@ -181,7 +245,7 @@ rhi_frame_result_t frame_end() override {
 // ---------------------------------------------------------------------------
 // GPU memory accounting (what we allocated, not what the driver committed)
 
-rhi_mem_t memory() { return rhi_mem; }
+rhi_mem_t memory() { rhi_mem_t result = rhi_mem; result.geometry_breakdown_supported = 1; return result; }
 
 static size_t format_bpp(rhi_format_t f) {
     switch (f) {
@@ -316,9 +380,15 @@ int target_snapshot_depth(const rhi_target_t *t, rhi_texture_t *dst) override {
 }
 
 void target_free(rhi_target_t *t) {
-    if (t->fbo) glDeleteFramebuffers(1, &t->fbo);
-    if (t->color.id) { glDeleteTextures(1, &t->color.id); rhi_mem.targets -= (size_t)t->color.w * t->color.h * format_bpp(t->color.fmt); }
-    if (t->depth.id) { glDeleteTextures(1, &t->depth.id); rhi_mem.targets -= (size_t)t->depth.w * t->depth.h * format_bpp(t->depth.fmt); }
+    if (!t) return;
+    const bool lost = device_lost();
+    if (!lost && !release_errors("before target release")) return;
+    if (t->fbo && !lost) glDeleteFramebuffers(1, &t->fbo);
+    if (t->color.id && !lost) glDeleteTextures(1, &t->color.id);
+    if (t->depth.id && !lost) glDeleteTextures(1, &t->depth.id);
+    if (!lost && !release_errors("releasing target")) return;
+    if (t->color.id) rhi_mem.targets -= (size_t)t->color.w * t->color.h * format_bpp(t->color.fmt);
+    if (t->depth.id) rhi_mem.targets -= (size_t)t->depth.w * t->depth.h * format_bpp(t->depth.fmt);
     memset(t, 0, sizeof *t);
 }
 void target_begin(const rhi_target_t *t, float r, float g, float b) {
@@ -338,9 +408,12 @@ void backbuffer(int w, int h) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);
 }
-void read_pixels(int x, int y, int w, int h, unsigned char *rgba) {
+int read_pixels(int x, int y, int w, int h, unsigned char *rgba) override {
+    if (!rgba || w <= 0 || h <= 0) return 0;
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    return 1;
 }
+int read_pixels_supported() override { return 1; }
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
 int backbuffer_capture_read(int w, int h, unsigned char *rgba, size_t bytes) {
     if (frame_open || w <= 0 || h <= 0 || !rgba ||
@@ -471,14 +544,13 @@ void read_depth(const rhi_target_t *t, float *depth) {
 #define GL_PATCHES 0x000E
 #endif
 int tessellation_supported() {
-    static int sup = -1;
-    if (sup < 0) {
+    if (tess_supported < 0) {
         const char *e = getenv("MARE_TESS");
-        sup = GLAD_GL_VERSION_4_0 && glPatchParameteri && glCreateShader ? 1 : 0;
-        if (e && !atoi(e)) sup = 0;
-        LOG_INFO("gpu", "tessellation %s%s", sup ? "available (GL 4.0)" : "unavailable", e && !atoi(e) ? " (disabled by MARE_TESS=0)" : "");
+        tess_supported = GLAD_GL_VERSION_4_0 && glPatchParameteri && glCreateShader ? 1 : 0;
+        if (e && !atoi(e)) tess_supported = 0;
+        LOG_INFO("gpu", "tessellation %s%s", tess_supported ? "available (GL 4.0)" : "unavailable", e && !atoi(e) ? " (disabled by MARE_TESS=0)" : "");
     }
-    return sup;
+    return tess_supported;
 }
 #ifndef GL_GEOMETRY_SHADER
 #define GL_GEOMETRY_SHADER 0x8DD9
@@ -486,14 +558,13 @@ int tessellation_supported() {
 // Geometry stage: core since GL 3.2. MARE_GEOM=0 forces the vertex-only fallbacks (the rig's
 // cordage goes back to fixed-width quads), which is the A/B for the screen-space ropes.
 int geometry_shader_supported() {
-    static int sup = -1;
-    if (sup < 0) {
+    if (geometry_supported < 0) {
         const char *e = getenv("MARE_GEOM");
-        sup = (GLAD_GL_VERSION_3_2 || GLAD_GL_VERSION_4_0) && glCreateShader ? 1 : 0;
-        if (e && !atoi(e)) sup = 0;
-        LOG_INFO("gpu", "geometry stage %s%s", sup ? "available (GL 3.2)" : "unavailable", e && !atoi(e) ? " (disabled by MARE_GEOM=0)" : "");
+        geometry_supported = (GLAD_GL_VERSION_3_2 || GLAD_GL_VERSION_4_0) && glCreateShader ? 1 : 0;
+        if (e && !atoi(e)) geometry_supported = 0;
+        LOG_INFO("gpu", "geometry stage %s%s", geometry_supported ? "available (GL 3.2)" : "unavailable", e && !atoi(e) ? " (disabled by MARE_GEOM=0)" : "");
     }
-    return sup;
+    return geometry_supported;
 }
 void set_f1(int loc, float x)                            { glUniform1f(loc, x); }
 void set_f2(int loc, float x, float y)                   { glUniform2f(loc, x, y); }
@@ -559,7 +630,11 @@ rhi_pipeline_t pipeline_make(const rhi_pipeline_desc_t *d) {
 
 void pipeline_destroy(rhi_pipeline_t *p) {
     if (p && p->id) {
-        glDeleteProgram(p->id);
+        if (!device_lost()) {
+            if (!release_errors("before pipeline release")) return;
+            glDeleteProgram(p->id);
+            if (!release_errors("releasing pipeline")) return;
+        }
         *p = {};
     }
 }
@@ -570,35 +645,90 @@ rhi_stats_t frame_stats() { return rhi_stats; }
 // ---------------------------------------------------------------------------
 // GPU timer queries (ARB_timer_query, core since GL 3.3)
 //
-// Each scope keeps a small ring of queries. We write into the slot for this frame and read back
-// the slot RHI_GPU_LAG frames old, which is always finished by then, so the CPU never stalls.
+// Each scope keeps a small ring of queries. Pending slots are never overwritten or waited on;
+// when the GPU falls behind, the corresponding measurement is skipped until the slot is ready.
 
 int gpu_timers_ok() {
     if (gpu_supported < 0) {
-        gpu_supported = glGenQueries && glBeginQuery && glEndQuery && glGetQueryObjectui64v ? 1 : 0;
+        gpu_supported = glGenQueries && glDeleteQueries && glBeginQuery && glEndQuery &&
+                        glGetQueryObjectiv && glGetQueryObjectui64v ? 1 : 0;
         if (!gpu_supported) LOG_WARN("rhi", "GPU timer queries unavailable: per-pass GPU times will read 0");
     }
     return gpu_supported;
 }
 int gpu_timers_supported() { return gpu_timers_ok(); }
 
+void shutdown() override {
+    const bool lost = device_lost();
+    if (!lost && gpu_open >= 0) glEndQuery(GL_TIME_ELAPSED);
+    for (int i = 0; i < gpu_nscopes; ++i) {
+        for (unsigned query : gpu_scopes[i].q)
+            if (query && !lost) glDeleteQueries(1, &query);
+        gpu_scopes[i] = {};
+    }
+    gpu_nscopes = gpu_frame = 0;
+    gpu_serial = 0;
+    gpu_open = gpu_supported = -1;
+    tess_supported = geometry_supported = -1;
+    occq_target = 0;
+    rhi_bound_vao = 0;
+    rhi_bound_patches = rhi_bound_lines = 0;
+    frame_open = false;
+}
+bool shutdown_checked() override {
+    if (rhi_mem.ntextures || rhi_mem.nbuffers || rhi_mem.targets || !geometry_vertex_bytes.empty()) {
+        LOG_ERROR("rhi", "GL: GPU resources remain during checked shutdown");
+        return false;
+    }
+    if (!device_lost()) {
+        glFinish();
+        if (glGetError() != GL_NO_ERROR) {
+            LOG_ERROR("rhi", "GL: could not verify completion during shutdown");
+            return false;
+        }
+    }
+    shutdown();
+    return true;
+}
+
 int gpu_scope(const char *name) {
-    for (int i = 0; i < gpu_nscopes; ++i) if (!strcmp(gpu_scopes[i].name, name)) return i;
-    if (gpu_nscopes >= RHI_GPU_SCOPES) return -1;
+    if (!name || !*name) {
+        LOG_ERROR("rhi", "GL: GPU scope name must not be empty");
+        if (pending_gpu_errors < INT_MAX) ++pending_gpu_errors;
+        return -1;
+    }
+    for (int i = 0; i < gpu_nscopes; ++i) if (gpu_scopes[i].name == name) return i;
+    if (gpu_nscopes >= RHI_GPU_SCOPES) {
+        LOG_ERROR("rhi", "GL: GPU scope capacity exceeded");
+        if (pending_gpu_errors < INT_MAX) ++pending_gpu_errors;
+        return -1;
+    }
     gpu_scopes[gpu_nscopes].name = name;
     return gpu_nscopes++;
 }
-const char *gpu_scope_name(int s) { return s >= 0 && s < gpu_nscopes ? gpu_scopes[s].name : ""; }
+const char *gpu_scope_name(int s) { return s >= 0 && s < gpu_nscopes ? gpu_scopes[s].name.c_str() : ""; }
 int gpu_scope_count() { return gpu_nscopes; }
 float gpu_ms(int s) { return s >= 0 && s < gpu_nscopes ? gpu_scopes[s].ms : 0.f; }
 
 void gpu_begin(int s) {
-    if (s < 0 || !gpu_timers_ok() || gpu_open >= 0) return;
+    if (s < 0 || s >= gpu_nscopes) {
+        LOG_ERROR("rhi", "GL: invalid GPU scope %d", s);
+        if (pending_gpu_errors < INT_MAX) ++pending_gpu_errors;
+        return;
+    }
+    if (!gpu_timers_ok() || gpu_open >= 0) return;
     gpu_scope_t *g = &gpu_scopes[s];
-    int slot = gpu_frame % RHI_GPU_LAG;
+    unsigned slot = gpu_frame % RHI_GPU_LAG;
+    if (g->issued[slot]) return;
     if (!g->q[slot]) glGenQueries(1, &g->q[slot]);
+    if (!g->q[slot]) {
+        LOG_ERROR("rhi", "GL: GPU timer query allocation failed");
+        if (pending_gpu_errors < INT_MAX) ++pending_gpu_errors;
+        return;
+    }
     glBeginQuery(GL_TIME_ELAPSED, g->q[slot]);
-    g->issued[slot] = 1; gpu_open = s;
+    g->serial[slot] = ++gpu_serial;
+    g->issued[slot] = 1; gpu_open = s; gpu_open_slot = slot;
 }
 void gpu_end() {
     if (gpu_open < 0) return;
@@ -607,14 +737,19 @@ void gpu_end() {
 }
 void gpu_collect() {
     if (!gpu_timers_ok()) return;
-    int slot = (gpu_frame + 1) % RHI_GPU_LAG;          // the oldest slot in the ring
+    unsigned slot = (gpu_frame + 1) % RHI_GPU_LAG;     // the oldest slot in the ring
     for (int i = 0; i < gpu_nscopes; ++i) {
         gpu_scope_t *g = &gpu_scopes[i];
         if (!g->issued[slot] || !g->q[slot]) continue;
+        if (gpu_open == i && slot == gpu_open_slot) continue;
         GLint ready = 0; glGetQueryObjectiv(g->q[slot], GL_QUERY_RESULT_AVAILABLE, &ready);
         if (!ready) continue;
         GLuint64 ns = 0; glGetQueryObjectui64v(g->q[slot], GL_QUERY_RESULT, &ns);
-        g->ms = (float)(ns / 1.0e6); g->issued[slot] = 0;
+        if (g->serial[slot] > g->latest) {
+            g->ms = (float)(ns / 1.0e6);
+            g->latest = g->serial[slot];
+        }
+        g->issued[slot] = 0;
     }
     gpu_frame++;
 }
@@ -653,6 +788,9 @@ static void gl_format(rhi_format_t fmt, GLint *internal, GLenum *format, GLenum 
 }
 
 rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap, const void *data) {
+    const bool trace = getenv("MARE_GL_TEXTURE_UPLOAD_TRACE") != nullptr;
+    const double started = trace ? diag_now() : 0.0;
+    double storage_ms = 0.0, mip_ms = 0.0;
     texture_collect_errors("before texture creation");
     TextureBindingScope binding;
     rhi_texture_t t = { .w = w, .h = h, .fmt = fmt };
@@ -665,8 +803,10 @@ rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, 
         creation_errors += texture_collect_errors("texture binding");
     }
     if (t.id && !creation_errors) {
+        const double before_storage = trace ? diag_now() : 0.0;
         glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
         creation_errors += texture_collect_errors("texture storage");
+        if (trace) storage_ms = (diag_now() - before_storage) * 1000.0;
     }
     if (creation_errors || !t.id) {
         if (!creation_errors && pending_texture_errors < INT_MAX) ++pending_texture_errors;
@@ -686,8 +826,10 @@ rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, 
     creation_errors += texture_collect_errors("texture vertical wrap");
     size_t extra = 0;
     if (filter == RHI_FILTER_MIPMAP) {
+        const double before_mips = trace ? diag_now() : 0.0;
         glGenerateMipmap(GL_TEXTURE_2D);
         creation_errors += texture_collect_errors("texture mipmaps");
+        if (trace) mip_ms = (diag_now() - before_mips) * 1000.0;
         for (int mw = w, mh = h; mw > 1 || mh > 1;) {
             mw = mw > 1 ? mw / 2 : 1;
             mh = mh > 1 ? mh / 2 : 1;
@@ -712,6 +854,13 @@ rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, 
         if (rhi_aniso_max > 1.f && rhi_aniso_ntex < RHI_ANISO_TRACK)
             rhi_aniso_tex[rhi_aniso_ntex++] = t.id;
     }
+    if (trace) {
+        const double elapsed_ms = (diag_now() - started) * 1000.0;
+        if (elapsed_ms >= 5.0)
+            LOG_INFO("rhi", "GL texture upload trace: %dx%d format=%d mip=%d data=%d storage=%.3f ms mipgen=%.3f ms total=%.3f ms",
+                     w, h, fmt, filter == RHI_FILTER_MIPMAP, data != nullptr,
+                     storage_ms, mip_ms, elapsed_ms);
+    }
     return t;
 }
 void texture_update(rhi_texture_t *t, const void *data) {
@@ -728,11 +877,27 @@ void texture_update_rect(rhi_texture_t *t, int x, int y, int w, int h, const voi
     glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, format, type, data);
     if (rhi_mip_extra_bytes.find(t->id) != rhi_mip_extra_bytes.end()) glGenerateMipmap(GL_TEXTURE_2D);
 }
+int texture_update_rect_checked(rhi_texture_t *t, int x, int y, int w, int h, const void *data) override {
+    texture_collect_errors("before checked texture update");
+    if (!t || !t->id || !data || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+        x > t->w || y > t->h || w > t->w - x || h > t->h - y) {
+        LOG_ERROR("rhi", "GL: invalid texture update");
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return 0;
+    }
+    texture_update_rect(t, x, y, w, h, data);
+    return texture_collect_errors("checked texture update") == 0;
+}
 // 0.23.5 (todo 447): the texture cache evicts with this. The accounting texture_make added is
 // given back, the name is deleted and the handle cleared, so a stale copy cannot bind a name
 // the driver has since reused.
 void texture_destroy(rhi_texture_t *t) {
     if (!t || !t->id) return;
+    if (!device_lost()) {
+        if (!release_errors("before texture release")) return;
+        glDeleteTextures(1, &t->id);
+        if (!release_errors("releasing texture")) return;
+    }
     rhi_mem.textures -= (size_t)t->w * t->h * format_bpp(t->fmt);
     auto mip = rhi_mip_extra_bytes.find(t->id);
     if (mip != rhi_mip_extra_bytes.end()) {
@@ -746,7 +911,6 @@ void texture_destroy(rhi_texture_t *t) {
         }
     }
     if (rhi_mem.ntextures > 0) rhi_mem.ntextures--;
-    glDeleteTextures(1, &t->id);
     *t = rhi_texture_t{};
 }
 
@@ -794,23 +958,39 @@ rhi_geometry_t geometry_make(const rhi_layout_t *layout, const void *verts, int 
         apply_layout(layout, 1);
     }
     glBindVertexArray(0); rhi_bound_vao = 0;
-    const int errors = texture_collect_errors("geometry creation");
-    if (errors || !g.vao || !g.vbo || (indices && !g.ebo) || (g.inst_stride && !g.ibo)) {
-        if (!errors && pending_texture_errors < INT_MAX) ++pending_texture_errors;
+    const auto discard_geometry = [&] {
         if (g.ibo) glDeleteBuffers(1, &g.ibo);
         if (g.ebo) glDeleteBuffers(1, &g.ebo);
         if (g.vbo) glDeleteBuffers(1, &g.vbo);
         if (g.vao) glDeleteVertexArrays(1, &g.vao);
         texture_collect_errors("failed geometry cleanup");
+    };
+    const int errors = texture_collect_errors("geometry creation");
+    if (errors || !g.vao || !g.vbo || (indices && !g.ebo) || (g.inst_stride && !g.ibo)) {
+        if (!errors && pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        discard_geometry();
         LOG_ERROR("rhi", "GL: geometry creation failed");
         return {};
     }
     g.vstride = layout->stride[0];
-    geometry_vertex_bytes.emplace(g.vbo, (size_t)nverts * g.vstride);
+    try {
+        if (!geometry_vertex_bytes.emplace(g.vbo, (size_t)nverts * g.vstride).second) {
+            LOG_ERROR("rhi", "GL: geometry buffer %u is already tracked", g.vbo);
+            if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+            discard_geometry();
+            return {};
+        }
+    } catch (const std::bad_alloc &) {
+        LOG_ERROR("rhi", "GL: unable to track geometry allocation");
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        discard_geometry();
+        return {};
+    }
     rhi_mem.buffers += (size_t)nverts * g.vstride;
+    rhi_mem.active_vertex_bytes += (size_t)nverts * g.vstride;
     ++rhi_mem.nbuffers;
-    if (g.ebo) { rhi_mem.buffers += (size_t)nindices * sizeof(unsigned); ++rhi_mem.nbuffers; }
-    if (g.ibo) { rhi_mem.buffers += (size_t)g.inst_capacity * g.inst_stride; ++rhi_mem.nbuffers; }
+    if (g.ebo) { rhi_mem.buffers += (size_t)nindices * sizeof(unsigned); rhi_mem.active_index_bytes += (size_t)nindices * sizeof(unsigned); ++rhi_mem.nbuffers; }
+    if (g.ibo) { rhi_mem.buffers += (size_t)g.inst_capacity * g.inst_stride; rhi_mem.active_instance_bytes += (size_t)g.inst_capacity * g.inst_stride; ++rhi_mem.nbuffers; }
     return g;
 }
 
@@ -818,22 +998,30 @@ rhi_geometry_t geometry_make(const rhi_layout_t *layout, const void *verts, int 
 // drawing). The accounting mirrors rhi_geometry_make so rhi_memory() stays truthful.
 void geometry_free(rhi_geometry_t *g) {
     if (!g || !g->vao) return;
-    if (rhi_bound_vao == g->vao) { glBindVertexArray(0); rhi_bound_vao = 0; }
+    const bool lost = device_lost();
+    if (g->vbo && !geometry_vertex_bytes.count(g->vbo)) {
+        LOG_ERROR("rhi", "GL: geometry vertex allocation not tracked for buffer %u", g->vbo);
+        if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
+        return;
+    }
+    if (!lost && !release_errors("before geometry release")) return;
+    if (rhi_bound_vao == g->vao) { if (!lost) glBindVertexArray(0); rhi_bound_vao = 0; }
+    if (!lost) {
+        if (g->vbo) glDeleteBuffers(1, &g->vbo);
+        if (g->ebo) glDeleteBuffers(1, &g->ebo);
+        if (g->ibo) glDeleteBuffers(1, &g->ibo);
+        glDeleteVertexArrays(1, &g->vao);
+        if (!release_errors("releasing geometry")) return;
+    }
     if (g->vbo) {
         const auto allocation = geometry_vertex_bytes.find(g->vbo);
-        if (allocation == geometry_vertex_bytes.end()) {
-            LOG_ERROR("rhi", "GL: geometry vertex allocation not tracked for buffer %u", g->vbo);
-            if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
-            return;
-        }
-        glDeleteBuffers(1, &g->vbo);
         rhi_mem.buffers -= allocation->second;
+        rhi_mem.active_vertex_bytes -= allocation->second;
         geometry_vertex_bytes.erase(allocation);
         rhi_mem.nbuffers--;
     }
-    if (g->ebo) { glDeleteBuffers(1, &g->ebo); rhi_mem.buffers -= (size_t)g->nindices * sizeof(unsigned); rhi_mem.nbuffers--; }
-    if (g->ibo) { glDeleteBuffers(1, &g->ibo); rhi_mem.buffers -= (size_t)g->inst_capacity * g->inst_stride; rhi_mem.nbuffers--; }
-    glDeleteVertexArrays(1, &g->vao);
+    if (g->ebo) { rhi_mem.buffers -= (size_t)g->nindices * sizeof(unsigned); rhi_mem.active_index_bytes -= (size_t)g->nindices * sizeof(unsigned); rhi_mem.nbuffers--; }
+    if (g->ibo) { rhi_mem.buffers -= (size_t)g->inst_capacity * g->inst_stride; rhi_mem.active_instance_bytes -= (size_t)g->inst_capacity * g->inst_stride; rhi_mem.nbuffers--; }
     memset(g, 0, sizeof *g);
 }
 
@@ -854,6 +1042,7 @@ void geometry_update(rhi_geometry_t *g, const void *verts, int nverts) {
     glBufferData(GL_ARRAY_BUFFER, capacity, requested == capacity ? verts : nullptr, GL_STREAM_DRAW);
     if (texture_collect_errors("geometry update allocation")) return;
     rhi_mem.buffers += capacity - allocation->second;
+    rhi_mem.active_vertex_bytes += capacity - allocation->second;
     allocation->second = capacity;
     if (requested < capacity) {
         glBufferSubData(GL_ARRAY_BUFFER, 0, requested, verts);
@@ -864,30 +1053,35 @@ void geometry_update(rhi_geometry_t *g, const void *verts, int nverts) {
 }
 
 void geometry_instances(rhi_geometry_t *g, const void *data, int n) {
-    if (n == 0) return;
+    (void)geometry_instances_checked(g, data, n);
+}
+int geometry_instances_checked(rhi_geometry_t *g, const void *data, int n) override {
+    if (n == 0) return 1;
     texture_collect_errors("before geometry instance update");
     if (!g || !g->ibo || !geometry_vertex_bytes.count(g->vbo) || !data || n < 0 ||
         g->inst_stride <= 0 || g->inst_capacity <= 0) {
         LOG_ERROR("rhi", "GL: invalid geometry instance update");
         if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
-        return;
+        return 0;
     }
     const int capacity = n > g->inst_capacity ? (n <= INT_MAX / 2 ? n * 2 : n) : g->inst_capacity;
     if ((size_t)capacity > (size_t)std::numeric_limits<GLsizeiptr>::max() / (size_t)g->inst_stride) {
         LOG_ERROR("rhi", "GL: geometry instance allocation size overflow");
         if (pending_texture_errors < INT_MAX) ++pending_texture_errors;
-        return;
+        return 0;
     }
     const size_t bytes = (size_t)capacity * g->inst_stride;
     glBindBuffer(GL_ARRAY_BUFFER, g->ibo);
     // Replace the store before writing: the previous frame may still be reading it.
     glBufferData(GL_ARRAY_BUFFER, bytes, 0, GL_STREAM_DRAW);
-    if (texture_collect_errors("geometry instance allocation")) return;
+    if (texture_collect_errors("geometry instance allocation")) return 0;
     rhi_mem.buffers += bytes - (size_t)g->inst_capacity * g->inst_stride;
+    rhi_mem.active_instance_bytes += bytes - (size_t)g->inst_capacity * g->inst_stride;
     g->inst_capacity = capacity;
     glBufferSubData(GL_ARRAY_BUFFER, 0, (size_t)n * g->inst_stride, data);
-    if (texture_collect_errors("geometry instance upload")) return;
+    if (texture_collect_errors("geometry instance upload")) return 0;
     rhi_stats.upload_bytes += (size_t)n * g->inst_stride;
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -905,7 +1099,7 @@ void geometry_instances(rhi_geometry_t *g, const void *data, int n) {
 #ifndef GL_QUERY_RESULT
 #define GL_QUERY_RESULT 0x8866
 #endif
-int occlusion_supported() { return glGenQueries && glBeginQuery && glEndQuery && glGetQueryObjectui64v ? 1 : 0; }
+int occlusion_supported() { return glGenQueries && glDeleteQueries && glBeginQuery && glEndQuery && glGetQueryObjectui64v ? 1 : 0; }
 unsigned query_make() { unsigned q = 0; if (occlusion_supported()) glGenQueries(1, &q); return q; }
 void query_begin(unsigned q) {
     if (!q) return;
@@ -924,6 +1118,11 @@ int query_result(unsigned q, int *passed) {
     if (!avail) return 0;
     GLuint64 r = 1; glGetQueryObjectui64v(q, GL_QUERY_RESULT, &r);
     *passed = r != 0; return 1;
+}
+void query_destroy(unsigned q) {
+    if (!q || !glDeleteQueries) return;
+    if (device_lost()) return;
+    GLuint name = q; glDeleteQueries(1, &name);
 }
 void color_write(int on) { glColorMask(on, on, on, on); }
 

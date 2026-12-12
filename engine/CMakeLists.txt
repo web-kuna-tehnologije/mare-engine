@@ -53,6 +53,7 @@ set(MARE_ENGINE_CXX
     src/runtime/scene.cc
     src/runtime/shader_library.cc
     src/render/rhi.cc
+    src/render/device_recovery.cc
     src/render/rhi_null.cc
     src/render/textures.cc
     src/render/lod.cc
@@ -293,14 +294,27 @@ if(MARE_GLFW_OK)
         message(STATUS "DX12 native pass shaders: ${MARE_DXC}")
     endif()
 
-    option(MARE_EXPERIMENTAL_NATIVE_UI "Build experimental native UI shader packages" OFF)
-    option(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES "Build experimental native game shader packages" OFF)
+    # Vulkan and DX12 are full game renderers whenever their shader toolchain is present: the UI and
+    # game shader packages default ON then, and OFF otherwise (GL stays the only gameplay backend).
+    find_program(MARE_SPIRV_CROSS spirv-cross HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "${MARE_VULKAN_SDK_BIN}")
+    find_program(MARE_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "${MARE_VULKAN_SDK_BIN}")
+    # The shader embedding tools and the game's shaders live in the game repository; the
+    # standalone engine checkout (mare-engine) has neither, so there both stay OFF.
+    set(MARE_NATIVE_UI_DEFAULT OFF)
+    set(MARE_NATIVE_GAME_DEFAULT OFF)
+    if(WIN32 AND MARE_VULKAN_INCLUDE AND MARE_GLSLANG AND MARE_SPIRV_CROSS AND MARE_SPIRV_VAL AND MARE_DXC AND
+       Python3_Interpreter_FOUND AND EXISTS "${MARE_ROOT}/tools/native_ui_shader_embed.py")
+        set(MARE_NATIVE_UI_DEFAULT ON)
+        if(EXISTS "${MARE_ROOT}/game/assets/shaders" AND EXISTS "${MARE_ROOT}/game/src/gfx/wake.cc")
+            set(MARE_NATIVE_GAME_DEFAULT ON)
+        endif()
+    endif()
+    option(MARE_EXPERIMENTAL_NATIVE_UI "Build the native (Vulkan/DX12) UI shader packages" ${MARE_NATIVE_UI_DEFAULT})
+    option(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES "Build the native (Vulkan/DX12) game shader packages" ${MARE_NATIVE_GAME_DEFAULT})
     if(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES AND NOT MARE_EXPERIMENTAL_NATIVE_UI)
         message(FATAL_ERROR "Experimental native game passes currently require experimental native UI")
     endif()
     if(MARE_EXPERIMENTAL_NATIVE_UI)
-        find_program(MARE_SPIRV_CROSS spirv-cross HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "${MARE_VULKAN_SDK_BIN}")
-        find_program(MARE_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" "${MARE_VULKAN_SDK_BIN}")
         if(NOT WIN32 OR NOT MARE_VULKAN_INCLUDE OR NOT MARE_GLSLANG OR NOT MARE_SPIRV_CROSS OR
            NOT MARE_SPIRV_VAL OR NOT MARE_DXC OR NOT Python3_Interpreter_FOUND)
             message(FATAL_ERROR "Experimental native UI requires Windows, Vulkan headers, Python, glslangValidator, spirv-cross, spirv-val and dxc")
@@ -456,6 +470,7 @@ if(MARE_BUILD_NATIVE_PASS_SMOKE)
             target_link_libraries(mare_native_ui_smoke PRIVATE mare_render_backends mare_platform_glfw)
             mare_apply_common_flags(mare_native_ui_smoke)
             if(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES)
+                target_compile_definitions(mare_native_ui_smoke PRIVATE MARE_EXPERIMENTAL_NATIVE_GAME_PASSES=1)
                 add_executable(mare_native_game_smoke src/render/backends/native_game_smoke.cc)
                 target_link_libraries(mare_native_game_smoke PRIVATE mare_render_backends mare_platform_glfw)
                 mare_apply_common_flags(mare_native_game_smoke)

@@ -147,6 +147,17 @@ void dd_shutdown() {
     g_depth.clear(); g_top.clear();
 }
 
+bool dd_release_for_recovery() {
+    if (g_geo.vao) rhi_geometry_free(&g_geo);
+    if (g_prg.id) rhi_pipeline_destroy(&g_prg);
+    g_ready = false;
+    if (g_geo.vao || g_prg.id) {
+        LOG_ERROR("gpu", "debug draw resources could not be released for recovery");
+        return false;
+    }
+    return true;
+}
+
 int dd_lines_queued() { return (int)((g_depth.size() + g_top.size()) / 2); }
 
 }  // namespace mare::render

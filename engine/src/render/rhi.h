@@ -70,8 +70,29 @@ typedef struct rhi_geometry_t {
 } rhi_geometry_t;
 
 // device
+// Backend selection is fixed by the first rhi_init, rhi_shutdown_checked,
+// rhi_info, or rhi_vk_sky_offscreen call, including after shutdown.
+// Re-selecting that backend is allowed; attempted switches are reported by rhi_check_errors.
 void        rhi_init(void);                            // after the window/context exists
+// Returns 1 only when the backend verifies initialization. A failed attempt
+// must be followed by checked shutdown before trying again.
+int         rhi_init_checked(void);
+// True only for a backend-confirmed device loss, not an arbitrary frame error.
+int         rhi_device_lost(void);
+// Whether the backend supports verified teardown and device recreation.
+int         rhi_recovery_supported(void);
+// Presentation pacing the native backends follow (GL uses the window's swap interval): 1 waits
+// for vertical blank, 0 presents as soon as the frame is done and lets the game pace itself
+// (OPT.fps_cap). Vulkan reads it when the swapchain is (re)created, DX12 at every Present.
+void        rhi_set_swap_interval(int interval);
+int         rhi_swap_interval(void);
 void        rhi_shutdown(void);                        // before destroying the native window
+// Returns 1 only when the backend confirms teardown completed; 0 means teardown
+// failed or cannot be verified. On failure, rhi_init and initializing diagnostics
+// are rejected until a later checked shutdown succeeds; the void shutdown cannot
+// clear that guard. This does not rebuild or invalidate game resources and does
+// not prevent other RHI calls or replace the caller's lifecycle coordination.
+int         rhi_shutdown_checked(void);
 // Supply the native Win32 window before rhi_init when using Vulkan or DX12 (HWND, HINSTANCE).
 // The GL backend ignores these handles.
 void        rhi_set_native_window(void *window, void *instance);
@@ -104,9 +125,15 @@ void rhi_target_free(rhi_target_t *t);                           // for resize (
 void rhi_target_begin(const rhi_target_t *t, float r, float g, float b);  // bind + viewport + clear color/depth
 void rhi_target_resume(const rhi_target_t *t);                             // bind + viewport, keep contents (continue drawing into it)
 void rhi_backbuffer(int w, int h);                               // bind the window backbuffer, no clear
-// Read the bound target on OpenGL. Native backends currently report this as unsupported;
-// callers must not use desktop/window capture as a substitute for game-owned readback.
-void rhi_read_pixels(int x, int y, int w, int h, unsigned char *rgba);
+// Read w*h RGBA8 pixels of the bound target (backbuffer or offscreen colour target) at
+// (x, y), origin bottom-left, rows bottom-up (glReadPixels order) on every backend. Native
+// backends (Vulkan, DX12) read inside an open frame: they flush the work recorded so far,
+// wait for the GPU and continue the frame, so this is a synchronous stall for screenshots
+// and recording, not a per-frame path. Returns 1 on success, 0 on failure (unsupported
+// backend, no open native frame, unreadable target, device loss) with the output untouched.
+// Callers must not use desktop/window capture as a substitute for game-owned readback.
+int rhi_read_pixels(int x, int y, int w, int h, unsigned char *rgba);
+int rhi_read_pixels_supported(void);   // 1 when rhi_read_pixels can read the game's frame
 // Synchronously read an RGBA8 offscreen target into top-to-bottom RGBA rows.
 // Call outside an open frame. Returns 0 on error without modifying the output.
 int rhi_target_read_rgba8(const rhi_target_t *t, unsigned char *rgba, size_t bytes);
@@ -138,12 +165,17 @@ void rhi_texture_destroy(rhi_texture_t *t);                      // 0.23.5: give
 // Upload one sub-rectangle (the height atlas pages a 512x512 tile into a slot of a much
 // larger texture without touching the rest of it).
 void rhi_texture_update_rect(rhi_texture_t *t, int x, int y, int w, int h, const void *data);
+// Returns 1 when the update was accepted by the backend, 0 on failure.
+// In-frame uploads may still fail when the frame is subsequently submitted.
+int rhi_texture_update_rect_checked(rhi_texture_t *t, int x, int y, int w, int h, const void *data);
 void rhi_texture_bind(int slot, const rhi_texture_t *t);
 
 // geometry & draws
 rhi_geometry_t rhi_geometry_make(const rhi_layout_t *layout, const void *verts, int nverts,
                                  const unsigned *indices, int nindices);  // indices optional
 void rhi_geometry_instances(rhi_geometry_t *g, const void *data, int n); // stream per-frame instance data (grows the buffer)
+// Reports immediate upload success, not later submission or device-loss recovery.
+int rhi_geometry_instances_checked(rhi_geometry_t *g, const void *data, int n);
 void rhi_geometry_free(rhi_geometry_t *g);           // release the buffers (LOD streaming evicts meshes)
 // Re-upload the vertex data of a *dynamic* geometry (a simulated flag, rebuilt every frame): the
 // buffer is orphaned and refilled, growing when `nverts` outruns what was allocated.
@@ -182,6 +214,7 @@ unsigned rhi_query_make(void);                 // 0 if unsupported
 void     rhi_query_begin(unsigned q);
 void     rhi_query_end(void);
 int      rhi_query_result(unsigned q, int *passed);   // 1 when the result is in (passed = any sample drew)
+void     rhi_query_destroy(unsigned q);        // release a rhi_query_make handle; 0 / unsupported: no-op
 void     rhi_color_write(int on);              // colour mask for depth-only proxy draws (restore to 1)
 
 // tessellation (DESIGN_VISUAL.md step 5): available on GL 4.0+ contexts; a pipeline with
@@ -213,6 +246,10 @@ typedef struct rhi_mem_t {
     // Disjoint subsets of buffers, not additional allocations. Zero when not tracked.
     size_t cached_geometry_bytes, cached_draw_bytes, pending_dynamic_bytes;
     int cached_geometry_count, cached_draw_count, pending_dynamic_count;
+    // Active geometry buffers; excluded from the subsets above.
+    // Unsupported backends leave geometry_breakdown_supported at zero.
+    size_t active_vertex_bytes, active_index_bytes, active_instance_bytes;
+    int geometry_breakdown_supported;
 } rhi_mem_t;
 rhi_mem_t rhi_memory(void);
 

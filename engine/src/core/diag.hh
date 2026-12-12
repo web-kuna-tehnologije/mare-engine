@@ -106,21 +106,24 @@ public:
     void log(int level, const char *module, const char *where, const char *fmt, va_list va);
     void add_sink(LogSink *sink);                    // not owned; at most 4 (console/run/err/ring)
     void remove_sinks() { nsinks_ = 0; }
-    unsigned long long total() const { return seq_; }
-    int level_count(int level) const { return level >= 0 && level < LOG_LEVELS ? level_counts_[level] : 0; }
+    unsigned long long total() const;
+    unsigned long long crash_total_unsafe() const { return seq_; }
+    int level_count(int level) const;
+    int ring_count(const RingSink &ring) const;
+    bool ring_copy(const RingSink &ring, int i, log_record_t &out) const;
     const int *level_counts() const { return level_counts_; }
     // a new run restarts sequence numbers (level counts accumulate, as before)
     void begin_run(double t0) { run_start_ = t0; started_ = true; seq_ = 0; }
-    void set_sim_day(float day) { sim_day_ = day; }
-    float sim_day() const { return sim_day_; }
+    void set_sim_day(float day) { sim_day_.store(day, std::memory_order_relaxed); }
+    float sim_day() const { return sim_day_.load(std::memory_order_relaxed); }
 private:
-    SpinLock lock_;
+    mutable SpinLock lock_;
     LogSink *sinks_[4] = {nullptr, nullptr, nullptr, nullptr};
     int nsinks_ = 0;
     unsigned long long seq_ = 0;
     int level_counts_[LOG_LEVELS] = {0};
     double run_start_ = 0; bool started_ = false;
-    float sim_day_ = 0;
+    std::atomic<float> sim_day_{0};
 };
 
 class Metrics {

@@ -2,9 +2,10 @@
 // (docs/archive/REWRITE_PLAN.md T4). Every backend implements this one interface:
 //
 //   GlDevice      rhi_gl.cc    the production backend (GL 3 / 4.0 tessellation / 3.2 geometry)
-//   VulkanDevice  rhi_vk.cc    native Win32 surface and swapchain triangle pass; unsupported
-//                              game RHI operations report errors rather than drawing through GL
-//   Dx12Device    rhi_dx12.cc  native DXGI swapchain and triangle pass; same explicit limitation
+//   VulkanDevice  rhi_vk.cc    native Win32 surface and swapchain; the full game renderer when
+//                              built with the native game passes (MARE_EXPERIMENTAL_NATIVE_GAME_PASSES),
+//                              otherwise unsupported game RHI operations report errors
+//   Dx12Device    rhi_dx12.cc  native DXGI swapchain; same as Vulkan
 //
 // The active device is chosen once, before rhi_init (rhi_select / --rhi= / MARE_RHI), and the
 // `rhi_*` C functions in rhi.cc are one-line shims onto it, so no pass knows which backend it
@@ -20,6 +21,15 @@ extern "C" {
 
 namespace mare::engine::rhi {
 
+// The tail of the native backends' startup lines: what the build can draw beyond the swapchain.
+inline const char *native_scope_suffix() {
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    return "; full game renderer";
+#else
+    return "; other game RHI operations unsupported";
+#endif
+}
+
 struct Device {
     virtual ~Device() {}
     virtual const char *backend_name() = 0;
@@ -27,7 +37,13 @@ struct Device {
 
     // device
     virtual void        init() = 0;
+    // Checked initialization is opt-in: a void init alone cannot prove that
+    // a replacement device is usable.
+    virtual bool        init_checked() { return false; }
+    virtual bool        device_lost() { return false; }
+    virtual bool        recovery_supported() { return false; }
     virtual void        shutdown() {}
+    virtual bool        shutdown_checked() { shutdown(); return false; }
     virtual const char *info() = 0;
     virtual int         check_errors(const char *where) = 0;
     virtual int         gameplay_supported() { return 0; }
@@ -57,7 +73,8 @@ struct Device {
     virtual void         target_begin(const rhi_target_t *t, float r, float g, float b) = 0;
     virtual void         target_resume(const rhi_target_t *t) = 0;
     virtual void         backbuffer(int w, int h) = 0;
-    virtual void         read_pixels(int x, int y, int w, int h, unsigned char *rgba) = 0;
+    virtual int          read_pixels(int x, int y, int w, int h, unsigned char *rgba) = 0;   // 1 ok, 0 failed
+    virtual int          read_pixels_supported() { return 0; }
     virtual int          target_read_rgba8(const rhi_target_t *t, unsigned char *rgba, size_t bytes) = 0;
     virtual void         read_depth(const rhi_target_t *t, float *depth) = 0;
 
@@ -82,6 +99,10 @@ struct Device {
     virtual rhi_texture_t texture_make(int w, int h, rhi_format_t fmt, rhi_filter_t filter, rhi_wrap_t wrap, const void *data) = 0;
     virtual void          texture_update(rhi_texture_t *t, const void *data) = 0;
     virtual void          texture_update_rect(rhi_texture_t *t, int x, int y, int w, int h, const void *data) = 0;
+    virtual int           texture_update_rect_checked(rhi_texture_t *t, int x, int y, int w, int h, const void *data) {
+        texture_update_rect(t, x, y, w, h, data);
+        return 0;
+    }
     virtual void          texture_bind(int slot, const rhi_texture_t *t) = 0;
     // 0.23.5 (todo 447): give a texture back to the driver. The cache evicts with this; a
     // backend that cannot (the bring-up ones) says so once and leaves the handle alone.
@@ -92,6 +113,10 @@ struct Device {
     virtual void           geometry_free(rhi_geometry_t *g) = 0;
     virtual void           geometry_update(rhi_geometry_t *g, const void *verts, int nverts) = 0;
     virtual void           geometry_instances(rhi_geometry_t *g, const void *data, int n) = 0;
+    virtual int            geometry_instances_checked(rhi_geometry_t *g, const void *data, int n) {
+        geometry_instances(g, data, n);
+        return 0;
+    }
     virtual void           draw(rhi_geometry_t *g, int ninstances) = 0;
     virtual void           frame_stats_reset() = 0;
     virtual rhi_stats_t    frame_stats() = 0;
@@ -112,6 +137,7 @@ struct Device {
     virtual void     query_begin(unsigned q) = 0;
     virtual void     query_end() = 0;
     virtual int      query_result(unsigned q, int *passed) = 0;
+    virtual void     query_destroy(unsigned q) = 0;
     virtual void     color_write(int on) = 0;
 
     // anisotropy

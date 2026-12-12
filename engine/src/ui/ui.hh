@@ -28,6 +28,10 @@ namespace mare::ui {
 
 bool init();                         // false if any renderer resource could not be created
 void shutdown();                     // releases resources, including after a partial initialization
+// Render thread, between frames. Preserve UI context, skin and image handles
+// while releasing and subsequently rebuilding the renderer.
+bool release_for_recovery();
+bool restore_after_recovery();
 mu_Context *context();               // NULL until init()
 
 // One frame. feed() turns an Input's state into microui's events (mouse, wheel, the keys a UI
@@ -36,6 +40,7 @@ void feed(const platform::Input &in, int window_w, int window_h);
 void begin();
 void end_and_draw(int fb_w, int fb_h);
 void end_and_draw_to_target(const rhi_target_t *target);
+void end_without_draw();             // ends the frame without drawing (test captures of the scene alone)
 
 // A container that exists without creating it (the game asks before drawing into one).
 mu_Container *exists(mu_Context *ctx, const char *name);

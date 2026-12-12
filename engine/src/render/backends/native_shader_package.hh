@@ -15,8 +15,10 @@ namespace mare::engine::rhi {
 
 static inline bool native_game_tessellation_test_enabled() {
 #if defined(MARE_EXPERIMENTAL_NATIVE_GAME_PASSES) && defined(MARE_TEST_NATIVE_GAME_INTEGRATION)
+    // On by default so native frames match GL's tessellated sea and terrain; "0" selects the
+    // untessellated fallbacks (MARE_TEST_NATIVE_TESSELLATION=0).
     const char *option = std::getenv("MARE_TEST_NATIVE_TESSELLATION");
-    return option && std::strcmp(option, "1") == 0;
+    return !option || std::strcmp(option, "0") != 0;
 #else
     return false;
 #endif

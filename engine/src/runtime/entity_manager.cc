@@ -87,7 +87,7 @@ void EntityManager::update(Phase phase, const UpdateContext &ctx) {
 
 void EntityManager::render(Phase phase, const RenderContext &ctx) {
     for (auto &e : entities_)
-        if (e->phase() == phase && e->loaded_) e->on_render(ctx);
+        if (e->render_phase() == phase && e->loaded_) e->on_render(ctx);
 }
 
 } // namespace mare::runtime

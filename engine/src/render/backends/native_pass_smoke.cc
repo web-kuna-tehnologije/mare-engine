@@ -42,8 +42,151 @@ static int texture_mip_readback(const char *backend, const rhi_texture_t *textur
     return 0;
 }
 
+static bool frame_retention_failure_probe(const char *backend, int width, int height) {
+    const bool dx12 = std::strcmp(backend, "dx12") == 0;
+    for (int stage = 1; stage <= (dx12 ? 3 : 1); ++stage) {
+        unsigned char initial[64] = {}, actual[64] = {};
+        const unsigned char color[] = {255, 255, 255, 255};
+        const uint32_t depth = UINT32_MAX;
+        const bool depth_patch = stage == 3;
+        rhi_texture_t texture = rhi_texture_make(4, 4, depth_patch ? RHI_FMT_DEPTH24 : RHI_FMT_RGBA8,
+            stage == 2 ? RHI_FILTER_MIPMAP : RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, initial);
+        if (!texture.id) return false;
+        const void *patch = depth_patch ? static_cast<const void *>(&depth) : static_cast<const void *>(color);
+        bool ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+        if (ok) {
+            const int armed = dx12 ? mare::engine::rhi::dx12_arm_texture_frame_retention_failure(stage)
+                                   : mare::engine::rhi::vulkan_arm_texture_frame_retention_failure(stage);
+            const int accepted = rhi_texture_update_rect_checked(&texture, 0, 0, 1, 1, patch);
+            const int ended = rhi_frame_end();
+            ok = armed == 1 && accepted == 0 && ended == RHI_FRAME_READY &&
+                 rhi_check_errors("expected in-frame retention failure") == 1;
+        }
+        if (ok) ok = texture_readback(backend, &texture, actual, sizeof actual) &&
+                     !std::memcmp(actual, initial, sizeof actual);
+        if (ok) {
+            ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+            if (ok) {
+                const int accepted = rhi_texture_update_rect_checked(&texture, 0, 0, 1, 1, patch);
+                const int ended = rhi_frame_end();
+                ok = accepted == 1 && ended == RHI_FRAME_READY;
+            }
+        }
+        if (ok) {
+            std::memcpy(initial, patch, 4);
+            ok = texture_readback(backend, &texture, actual, sizeof actual) &&
+                 !std::memcmp(actual, initial, sizeof actual) &&
+                 rhi_check_errors("in-frame retention retry") == 0;
+        }
+        rhi_texture_destroy(&texture);
+        if (!ok || texture.id) return false;
+    }
+    const rhi_mem_t baseline = rhi_memory();
+    const unsigned char pixels[4] = {3, 5, 7, 11};
+    unsigned char actual[4] = {};
+    rhi_texture_t texture = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+    if (!texture.id) return false;
+    const unsigned original_id = texture.id;
+    bool ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+    if (ok) {
+        const int armed = dx12 ? mare::engine::rhi::dx12_arm_texture_frame_retention_failure(4)
+                               : mare::engine::rhi::vulkan_arm_texture_frame_retention_failure(4);
+        rhi_texture_destroy(&texture);
+        const int ended = rhi_frame_end();
+        ok = armed == 1 && texture.id == original_id && ended == RHI_FRAME_READY &&
+             rhi_check_errors("expected texture destruction retention failure") == 1;
+    }
+    if (ok) ok = texture_readback(backend, &texture, actual, sizeof actual) &&
+                 !std::memcmp(actual, pixels, sizeof pixels);
+    if (ok) {
+        ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+        if (ok) {
+            rhi_texture_destroy(&texture);
+            const int ended = rhi_frame_end();
+            ok = !texture.id && ended == RHI_FRAME_READY;
+        }
+    }
+    for (int i = 0; ok && i < 3; ++i) {
+        ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+        if (ok) ok = rhi_frame_end() == RHI_FRAME_READY;
+    }
+    if (texture.id) rhi_texture_destroy(&texture);
+    const rhi_mem_t after = rhi_memory();
+    if (!ok || texture.id || after.ntextures != baseline.ntextures ||
+        after.textures != baseline.textures || rhi_check_errors("texture destruction retry") != 0) return false;
+    rhi_target_t target = rhi_target_make(4, 4, RHI_FMT_RGBA8, 1);
+    if (!target.fbo) return false;
+    const unsigned original_fbo = target.fbo;
+    ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+    if (ok) {
+        rhi_target_begin(&target, 0, 0, 0);
+        const int armed = dx12 ? mare::engine::rhi::dx12_arm_texture_frame_retention_failure(5)
+                               : mare::engine::rhi::vulkan_arm_texture_frame_retention_failure(5);
+        rhi_target_free(&target);
+        const int rejected = rhi_texture_update_rect_checked(&target.color, 0, 0, 1, 1, pixels);
+        const int errors = rhi_check_errors("expected target retention and active attachment failures");
+        ok = armed == 1 && target.fbo == original_fbo && rejected == 0 && errors == 2;
+        if (ok) rhi_target_free(&target);
+        const int ended = rhi_frame_end();
+        ok = ok && !target.fbo && ended == RHI_FRAME_READY;
+    }
+    for (int i = 0; ok && i < 3; ++i) {
+        ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+        if (ok) ok = rhi_frame_end() == RHI_FRAME_READY;
+    }
+    if (target.fbo) rhi_target_free(&target);
+    const rhi_mem_t final = rhi_memory();
+    if (!ok || target.fbo || final.targets != baseline.targets ||
+        rhi_check_errors("target destruction retry") != 0) return false;
+    for (int stage : {6, 7}) for (bool with_data : {true, false}) {
+        ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+        if (!ok) return false;
+        const int armed = dx12 ? mare::engine::rhi::dx12_arm_texture_frame_retention_failure(stage)
+                               : mare::engine::rhi::vulkan_arm_texture_frame_retention_failure(stage);
+        rhi_texture_t failed = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST,
+                                               RHI_WRAP_CLAMP, with_data ? pixels : nullptr);
+        const bool rejected = !failed.id;
+        const int ended = rhi_frame_end();
+        if (failed.id) rhi_texture_destroy(&failed);
+        if (armed != 1 || !rejected || ended != RHI_FRAME_READY ||
+            rhi_check_errors("expected texture registration failure") != 1) return false;
+        ok = rhi_frame_begin(width, height, 0, 0, 0) == RHI_FRAME_READY;
+        if (!ok) return false;
+        rhi_texture_t retry = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST,
+                                              RHI_WRAP_CLAMP, pixels);
+        const int retry_end = rhi_frame_end();
+        ok = retry.id && retry_end == RHI_FRAME_READY &&
+             texture_readback(backend, &retry, actual, sizeof actual) &&
+             !std::memcmp(actual, pixels, sizeof pixels);
+        rhi_texture_destroy(&retry);
+        if (!ok || retry.id || rhi_check_errors("texture registration retry") != 0) return false;
+    }
+    const int armed = dx12 ? mare::engine::rhi::dx12_arm_texture_frame_retention_failure(6)
+                           : mare::engine::rhi::vulkan_arm_texture_frame_retention_failure(6);
+    rhi_texture_t failed = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+    const bool rejected = !failed.id;
+    if (failed.id) rhi_texture_destroy(&failed);
+    if (armed != 1 || !rejected || rhi_check_errors("expected closed-frame registration failure") != 1) return false;
+    rhi_texture_t retry = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+    ok = retry.id && texture_readback(backend, &retry, actual, sizeof actual) &&
+         !std::memcmp(actual, pixels, sizeof pixels);
+    rhi_texture_destroy(&retry);
+    return ok && !retry.id && rhi_check_errors("closed-frame registration retry") == 0 &&
+           rhi_memory().ntextures == baseline.ntextures && rhi_memory().textures == baseline.textures;
+}
+
 int main(int argc, char **argv) {
     const char *backend = argc > 1 ? argv[1] : "vulkan";
+    const bool test_gl_checked_texture = std::strcmp(backend, "gl-checked-texture") == 0;
+    const bool test_vk_retention = std::strcmp(backend, "vulkan-texture-retention-failure") == 0;
+    const bool test_dx12_retention = std::strcmp(backend, "dx12-texture-retention-failure") == 0;
+    const bool test_vk_frame_retention = std::strcmp(backend, "vulkan-frame-texture-retention-failure") == 0;
+    const bool test_dx12_frame_retention = std::strcmp(backend, "dx12-frame-texture-retention-failure") == 0;
+    if (test_gl_checked_texture) backend = "gl";
+    if (test_vk_retention) backend = "vulkan";
+    if (test_dx12_retention) backend = "dx12";
+    if (test_vk_frame_retention) backend = "vulkan";
+    if (test_dx12_frame_retention) backend = "dx12";
     const bool test_vk_window_lifecycle = std::strcmp(backend, "vulkan-window-lifecycle") == 0;
     const bool test_vk_geometry_alloc = std::strcmp(backend, "vulkan-geometry-allocation-failure") == 0;
     const bool test_dx12_geometry_alloc = std::strcmp(backend, "dx12-geometry-allocation-failure") == 0;
@@ -51,6 +194,8 @@ int main(int argc, char **argv) {
     const bool test_dx12_geometry_reuse = std::strcmp(backend, "dx12-dynamic-geometry-reuse") == 0;
     const bool test_vk_target_failure = std::strcmp(backend, "vulkan-target-creation-failure") == 0;
     const bool test_dx12_target_failure = std::strcmp(backend, "dx12-target-creation-failure") == 0;
+    const bool test_vk_timing_frame = std::strcmp(backend, "vulkan-timing-frame") == 0;
+    const bool test_dx12_timing_frame = std::strcmp(backend, "dx12-timing-frame") == 0;
 #ifndef _WIN32
     if (test_vk_window_lifecycle) {
         std::fprintf(stderr, "Vulkan window lifecycle smoke mode requires Win32\n");
@@ -64,6 +209,8 @@ int main(int argc, char **argv) {
     if (test_dx12_geometry_reuse) backend = "dx12";
     if (test_vk_target_failure) backend = "vulkan";
     if (test_dx12_target_failure) backend = "dx12";
+    if (test_vk_timing_frame) backend = "vulkan";
+    if (test_dx12_timing_frame) backend = "dx12";
     const bool inject_signal_failure = std::strcmp(backend, "dx12-signal") == 0;
     const bool inject_transfer_failure = std::strcmp(backend, "dx12-transfer") == 0;
     const bool inject_mip_failure = std::strcmp(backend, "dx12-mip-failure") == 0;
@@ -116,7 +263,7 @@ int main(int argc, char **argv) {
     desc.title = "Mare native RHI smoke test";
     desc.width = 640;
     desc.height = 360;
-    desc.no_client_api = true;
+    desc.no_client_api = !test_gl_checked_texture;
     std::unique_ptr<mare::platform::Window> window = mare::platform::create_window(desc);
     if (!window) {
         std::fprintf(stderr, "window creation failed\n");
@@ -125,8 +272,133 @@ int main(int argc, char **argv) {
 
     rhi_register_backends();
     rhi_select(backend);
+    if (test_gl_checked_texture) {
+        window->make_current();
+        if (!rhi_gl_load()) return 2;
+    }
     rhi_set_native_window(window->native_window_handle(), window->native_instance_handle());
     rhi_init();
+    if (test_vk_frame_retention || test_dx12_frame_retention) {
+        const bool ok = frame_retention_failure_probe(backend, desc.width, desc.height);
+        const int debug_errors = test_dx12_frame_retention && std::getenv("MARE_DX12_DEBUG")
+            ? mare::engine::rhi::dx12_debug_errors() : 0;
+        const int shutdown = rhi_shutdown_checked();
+        if (!ok || debug_errors || !shutdown) {
+            std::fprintf(stderr, "%s in-frame texture retention failure probe failed\n", backend);
+            return 1;
+        }
+        std::printf("%s in-frame texture retention failure and retry passed\n", backend);
+        return 0;
+    }
+    if (test_vk_retention || test_dx12_retention) {
+        const int probe = test_vk_retention ? mare::engine::rhi::vulkan_texture_retention_failure_probe()
+                                            : mare::engine::rhi::dx12_texture_retention_failure_probe();
+        const int errors = rhi_check_errors("expected texture retention allocation failures");
+        const int debug_errors = test_dx12_retention && std::getenv("MARE_DX12_DEBUG")
+            ? mare::engine::rhi::dx12_debug_errors() : 0;
+        const int shutdown = rhi_shutdown_checked();
+        if (probe != 1 || errors != 2 || debug_errors || !shutdown) {
+            std::fprintf(stderr, "%s texture retention failure and retry probe failed\n", backend);
+            return 1;
+        }
+        std::printf("%s texture retention failure and retry passed\n", backend);
+        return 0;
+    }
+    if (test_gl_checked_texture) {
+        const unsigned char pixels[16] = {};
+        rhi_texture_t texture = rhi_texture_make(2, 2, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+        const int valid = rhi_texture_update_rect_checked(&texture, 0, 0, 2, 2, pixels);
+        const int invalid_bounds = rhi_texture_update_rect_checked(&texture, 1, 0, 2, 1, pixels);
+        const int invalid_data = rhi_texture_update_rect_checked(&texture, 0, 0, 1, 1, nullptr);
+        const int errors = rhi_check_errors("expected invalid checked texture updates");
+        const int retried = rhi_texture_update_rect_checked(&texture, 1, 1, 1, 1, pixels);
+        const int retry_errors = rhi_check_errors("checked texture retry");
+        rhi_texture_destroy(&texture);
+        rhi_shutdown();
+        if (!valid || invalid_bounds || invalid_data || errors != 2 || !retried || retry_errors || texture.id) {
+            std::fprintf(stderr, "GL checked texture update contract failed\n");
+            return 1;
+        }
+        std::printf("GL checked texture update and retry passed\n");
+        return 0;
+    }
+
+    if (test_vk_timing_frame || test_dx12_timing_frame) {
+        bool passed = rhi_gpu_timers_supported() != 0;
+        const int null_scope = rhi_gpu_scope(nullptr);
+        const int empty_scope = rhi_gpu_scope("");
+        const int scope_errors = rhi_check_errors("expected invalid GPU scope names");
+        const int scope = rhi_gpu_scope("timing-frame-test");
+        passed = passed && null_scope == -1 && empty_scope == -1 && scope_errors == 2 && scope >= 0;
+        for (int frame = 0; frame < 4 && passed; ++frame) {
+            if (rhi_frame_begin(desc.width, desc.height, 0, 0, 0) != RHI_FRAME_READY) {
+                passed = false;
+                break;
+            }
+            rhi_gpu_begin(scope);
+            const auto before = present_count(backend);
+            const auto rejected = rhi_frame_end();
+            const auto rejected_again = rhi_frame_end();
+            const int error = rhi_check_errors("expected open GPU scope");
+            const auto after_rejection = present_count(backend);
+            rhi_gpu_begin(scope);
+            const int nested_error = rhi_check_errors("expected nested GPU scope");
+            rhi_gpu_end();
+            rhi_gpu_end();
+            const int unpaired_error = rhi_check_errors("expected unpaired GPU scope end");
+            const auto finished = rhi_frame_end();
+            passed = rejected == RHI_FRAME_ERROR && rejected_again == RHI_FRAME_ERROR &&
+                     error == 2 && nested_error == 1 && unpaired_error == 1 &&
+                     after_rejection == before && finished == RHI_FRAME_READY &&
+                     present_count(backend) == before + 1 &&
+                     rhi_check_errors("GPU scope frame retry") == 0;
+        }
+        for (int i = 1; i < RHI_GPU_SCOPES && passed; ++i) {
+            char name[32];
+            std::snprintf(name, sizeof name, "timing-frame-%d", i);
+            passed = rhi_gpu_scope(name) >= 0;
+        }
+        if (passed)
+            passed = rhi_gpu_scope("timing-frame-overflow") == -1 &&
+                     rhi_check_errors("expected GPU scope capacity") == 1;
+        if (passed && rhi_frame_begin(desc.width, desc.height, 0, 0, 0) == RHI_FRAME_READY) {
+            rhi_gpu_begin(scope);
+            passed = rhi_frame_end() == RHI_FRAME_ERROR &&
+                     rhi_check_errors("expected open GPU scope before shutdown") == 1;
+        } else {
+            passed = false;
+        }
+        const int debug_errors = test_dx12_timing_frame && std::getenv("MARE_DX12_DEBUG")
+            ? mare::engine::rhi::dx12_debug_errors() : 0;
+        rhi_shutdown();
+        const rhi_mem_t remaining = rhi_memory();
+        if (!passed || debug_errors || remaining.buffers || remaining.nbuffers ||
+            remaining.textures || remaining.ntextures || remaining.targets ||
+            rhi_check_errors("GPU scope shutdown")) {
+            std::fprintf(stderr, "%s GPU timing frame contract failed\n", backend);
+            return 1;
+        }
+        rhi_init();
+        const int next_scope = rhi_gpu_timers_supported() ? rhi_gpu_scope("timing-frame-restart") : -1;
+        passed = next_scope >= 0 && rhi_frame_begin(desc.width, desc.height, 0, 0, 0) == RHI_FRAME_READY;
+        if (passed) {
+            rhi_gpu_begin(next_scope);
+            rhi_gpu_end();
+            passed = rhi_frame_end() == RHI_FRAME_READY && rhi_check_errors("GPU scope restart") == 0;
+        }
+        const int restart_debug_errors = test_dx12_timing_frame && std::getenv("MARE_DX12_DEBUG")
+            ? mare::engine::rhi::dx12_debug_errors() : 0;
+        rhi_shutdown();
+        const rhi_mem_t after_restart = rhi_memory();
+        if (!passed || restart_debug_errors || after_restart.buffers || after_restart.nbuffers ||
+            after_restart.textures || after_restart.ntextures || after_restart.targets ||
+            rhi_check_errors("GPU scope restart shutdown")) {
+            std::fprintf(stderr, "%s GPU timing frame restart failed\n", backend);
+            return 1;
+        }
+        std::printf("%s GPU timing frame rejection, retry and shutdown passed\n", backend);
+        return 0;
+    }
 
     if (test_vk_target_failure || test_dx12_target_failure) {
         for (int scenario = 0; scenario < 12; ++scenario) {
@@ -173,7 +445,7 @@ int main(int argc, char **argv) {
     }
 
     if (test_vk_texture_lost) {
-        for (int mode = 0; mode < 5; ++mode) {
+        for (int mode = 0; mode < 29; ++mode) {
             const int passed = mare::engine::rhi::vulkan_texture_device_lost_probe(mode);
             rhi_shutdown();
             const rhi_mem_t remaining = rhi_memory();
@@ -182,9 +454,9 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "Vulkan texture device-loss mode %d failed\n", mode);
                 return 1;
             }
-            if (mode < 4) rhi_init();
+            if (mode < 28) rhi_init();
         }
-        std::printf("Vulkan texture device-loss fail-stop and cleanup passed for all five allocation stages\n");
+        std::printf("Vulkan device-loss fail-stop and cleanup passed for texture transfer and swapchain creation\n");
         return 0;
     }
 
@@ -427,7 +699,7 @@ int main(int argc, char **argv) {
         if (result == 0 && std::strcmp(backend, "vulkan") == 0) {
             const unsigned long long before = present_count(backend);
             if (mare::engine::rhi::vulkan_swapchain_failure_probe() != 1 ||
-                rhi_check_errors("injected swapchain failure") != 1 ||
+                rhi_check_errors("injected swapchain failure") != 3 ||
                 rhi_check_errors("injected swapchain failure cleared") != 0) {
                 std::fprintf(stderr, "Vulkan swapchain failure reporting or recovery failed\n");
                 result = 81;
@@ -514,14 +786,14 @@ int main(int argc, char **argv) {
                 rhi_texture_t owned = color_depth.color;
                 rhi_texture_t invalid = owned;
                 invalid.id = UINT32_MAX;
-                rhi_texture_update_rect(&owned, 15, 7, 2, 1, invalid_pixel);
+                const int rejected_update = rhi_texture_update_rect_checked(&owned, 15, 7, 2, 1, invalid_pixel);
                 rhi_texture_update(&owned, nullptr);
                 rhi_texture_update(&invalid, invalid_pixel);
                 rhi_texture_destroy(&owned);
                 rhi_texture_destroy(&invalid);
                 if (rhi_check_errors("invalid texture operations") != 5 ||
                     rhi_check_errors("texture operation errors cleared") != 0 ||
-                    owned.id != color_depth.color.id || invalid.id != UINT32_MAX) {
+                    rejected_update != 0 || owned.id != color_depth.color.id || invalid.id != UINT32_MAX) {
                     std::fprintf(stderr, "%s invalid texture operation reporting or ownership failed\n", backend);
                     result = 59;
                 }
@@ -823,7 +1095,7 @@ int main(int argc, char **argv) {
             rhi_texture_t texture = rhi_texture_make(4, 3, RHI_FMT_RGB8, RHI_FILTER_LINEAR,
                                                      RHI_WRAP_CLAMP, initial);
             rhi_texture_update(&texture, pixels);
-            rhi_texture_update_rect(&texture, 1, 1, 2, 1, patch);
+            const int accepted_update = rhi_texture_update_rect_checked(&texture, 1, 1, 2, 1, patch);
             rhi_texture_t retired = rhi_texture_make(4, 3, RHI_FMT_RGB8, RHI_FILTER_NEAREST,
                                                      RHI_WRAP_CLAMP, pixels);
             const uint32_t depth_values[] = {0, UINT32_MAX / 4, UINT32_MAX / 2, UINT32_MAX};
@@ -837,7 +1109,7 @@ int main(int argc, char **argv) {
             unsigned char actual[sizeof pixels] = {};
             uint32_t depth_actual[4] = {};
             unsigned char target_actual[4 * 3 * 4] = {};
-            if (!target.fbo || !texture.id || !depth.id || retired.id ||
+            if (!target.fbo || !texture.id || !depth.id || retired.id || !accepted_update ||
                 !texture_readback(backend, &texture, actual, sizeof actual) ||
                 std::memcmp(actual, expected, sizeof pixels) != 0 ||
                 !texture_readback(backend, &depth, (unsigned char *)depth_actual, sizeof depth_actual) ||
@@ -1661,6 +1933,8 @@ int main(int argc, char **argv) {
     }
 
     rhi_geometry_t previous_geometry = {};
+    rhi_texture_t previous_texture = {};
+    rhi_target_t previous_target = {};
     if (result == 0) {
         const rhi_attr_t attrs[] = {{"position", 0, 2, 0, 0}};
         const rhi_layout_t layout = {attrs, 1, {2 * sizeof(float), 0}};
@@ -1669,6 +1943,16 @@ int main(int argc, char **argv) {
         if (!previous_geometry.vao) {
             std::fprintf(stderr, "%s geometry creation before shutdown failed\n", backend);
             result = 15;
+        }
+    }
+    if (result == 0) {
+        const unsigned char pixels[4] = {23, 45, 67, 255};
+        previous_texture = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST,
+                                            RHI_WRAP_CLAMP, pixels);
+        previous_target = rhi_target_make(2, 2, RHI_FMT_RGBA8, 1);
+        if (!previous_texture.id || !previous_target.fbo) {
+            std::fprintf(stderr, "%s restart handle fixture failed\n", backend);
+            result = 93;
         }
     }
     if (result == 0) {
@@ -1758,6 +2042,14 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "D3D12 failed shutdown did not retain resources\n");
             result = 83;
         }
+        if (result == 0 && inject_signal_failure) {
+            rhi_init();
+            if (rhi_check_errors("rejected D3D12 restart") != 1 ||
+                rhi_memory().ntextures != before.ntextures) {
+                std::fprintf(stderr, "D3D12 restart was not rejected after failed shutdown\n");
+                result = 83;
+            }
+        }
         if (std::getenv("MARE_DX12_DEBUG") && mare::engine::rhi::dx12_debug_errors() != 0)
             result = 42;
         if (result == 0 && inject_dx12_lost_shutdown &&
@@ -1843,6 +2135,15 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "Vulkan failed shutdown did not retain resources\n");
             result = 84;
         }
+        if (result == 0) {
+            rhi_init();
+            if (rhi_check_errors("rejected Vulkan restart") != 1 ||
+                rhi_memory().targets != before.targets ||
+                rhi_memory().ntextures != before.ntextures) {
+                std::fprintf(stderr, "Vulkan restart was not rejected after failed shutdown\n");
+                result = 84;
+            }
+        }
         if (result == 0 && inject_vk_lost_shutdown &&
             (mare::engine::rhi::vulkan_shutdown_device_lost_probe() != 1 ||
              rhi_check_errors("simulated Vulkan device-loss shutdown") != 1 ||
@@ -1851,7 +2152,10 @@ int main(int argc, char **argv) {
             result = 91;
         }
     }
-    rhi_shutdown();
+    if (!rhi_shutdown_checked()) {
+        std::fprintf(stderr, "%s shutdown did not complete before restart\n", backend);
+        result = 96;
+    }
     if (result == 0) {
         rhi_init();
         info = rhi_info();
@@ -1872,7 +2176,34 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "%s geometry lifecycle after reinitialization failed\n", backend);
                 result = 16;
             }
-            rhi_geometry_free(&geometry);
+            const unsigned char pixels[4] = {89, 123, 177, 255};
+            unsigned char readback[4] = {};
+            rhi_texture_t texture = rhi_texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST,
+                                                    RHI_WRAP_CLAMP, pixels);
+            rhi_target_t target = rhi_target_make(2, 2, RHI_FMT_RGBA8, 1);
+            if (!texture.id || !target.fbo || texture.id == previous_texture.id ||
+                target.fbo == previous_target.fbo) {
+                std::fprintf(stderr, "%s reused a resource handle across restart\n", backend);
+                result = 94;
+            } else {
+                const rhi_mem_t before_stale = rhi_memory();
+                rhi_geometry_free(&previous_geometry);
+                rhi_texture_destroy(&previous_texture);
+                rhi_target_free(&previous_target);
+                const rhi_mem_t after_stale = rhi_memory();
+                if (rhi_check_errors("stale handles after restart") != 3 ||
+                    rhi_check_errors("stale handle errors cleared") != 0 ||
+                    before_stale.buffers != after_stale.buffers ||
+                    before_stale.nbuffers != after_stale.nbuffers ||
+                    before_stale.textures != after_stale.textures ||
+                    before_stale.ntextures != after_stale.ntextures ||
+                    before_stale.targets != after_stale.targets ||
+                    !texture_readback(backend, &texture, readback, sizeof readback) ||
+                    std::memcmp(readback, pixels, sizeof pixels)) {
+                    std::fprintf(stderr, "%s stale handle damaged resources after restart\n", backend);
+                    result = 95;
+                }
+            }
             if (std::strcmp(backend, "dx12") == 0) {
                 unsigned char pixels[4 * 4 * 4], mip[4];
                 std::memset(pixels, 127, sizeof pixels);
@@ -1893,11 +2224,20 @@ int main(int argc, char **argv) {
             window->framebuffer_size(&w, &h);
             const unsigned long long before_present = present_count(backend);
             rhi_frame_begin(w, h, 0.02f, 0.03f, 0.05f);
+            if (target.fbo) {
+                rhi_target_begin(&target, 0.25f, 0.5f, 0.75f);
+                rhi_backbuffer(w, h);
+            }
             rhi_frame_end();
+            rhi_target_free(&target);
+            rhi_texture_destroy(&texture);
+            rhi_geometry_free(&geometry);
             info = rhi_info();
             if (!info || std::strstr(info, "unavailable") ||
                 present_count(backend) != before_present + 1 ||
-                rhi_check_errors("presentation after reinitialization") != 0) {
+                rhi_check_errors("presentation after reinitialization") != 0 ||
+                (std::strcmp(backend, "dx12") == 0 && std::getenv("MARE_DX12_DEBUG") &&
+                 mare::engine::rhi::dx12_debug_errors() != 0)) {
                 std::fprintf(stderr, "%s presentation failed after reinitialization\n", backend);
                 result = 14;
             }

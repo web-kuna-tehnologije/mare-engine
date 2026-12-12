@@ -39,7 +39,7 @@ struct NullDevice : Device {
     void target_begin(const rhi_target_t *, float, float, float) override {  }
     void target_resume(const rhi_target_t *) override {  }
     void backbuffer(int, int) override {  }
-    void read_pixels(int, int, int, int, unsigned char *) override {  }
+    int read_pixels(int, int, int, int, unsigned char *) override { return 0; }
     int target_read_rgba8(const rhi_target_t *, unsigned char *, size_t) override {
         LOG_ERROR("rhi", "null device cannot read color targets");
         return 0;
@@ -84,6 +84,7 @@ struct NullDevice : Device {
     void query_begin(unsigned) override {  }
     void query_end() override {  }
     int query_result(unsigned, int *) override { return 0; }
+    void query_destroy(unsigned) override {  }
     void color_write(int) override {  }
     float anisotropy() override { return 0.f; }
     float anisotropy_max() override { return 0.f; }

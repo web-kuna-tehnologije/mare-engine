@@ -13,6 +13,8 @@ extern "C" {
 #include <cstdlib>
 #include <cstdio>
 #include <cmath>
+#include <limits>
+#include <utility>
 #include <vector>
 
 #define STBRP_STATIC
@@ -40,6 +42,7 @@ int ATLAS_WIDTH = 0, ATLAS_HEIGHT = 0, ATLAS_WHITE = 0, ATLAS_FONT = 0;
 mu_Context    g_ctx{};
 bool          g_ready = false;
 rhi_texture_t g_atlas{};
+rhi_texture_t g_orphan_atlas{};
 rhi_pipeline_t g_prg{};
 rhi_geometry_t g_geo{};
 
@@ -94,6 +97,11 @@ const char *IMG_FS =
 
 rhi_pipeline_t g_img_prg{};
 std::vector<rhi_texture_t> g_images(1);   // slot 0 is "no image"
+struct ImageSource { int w = 0, h = 0; std::vector<unsigned char> pixels; };
+std::vector<ImageSource> g_image_sources(1);
+std::vector<unsigned char> g_atlas_source;
+bool g_recovery_active = false;
+bool g_recovery_was_ready = false;
 
 unsigned utf8_next(const char *&p, const char *end) {
     unsigned char c = (unsigned char)*p++;
@@ -483,6 +491,10 @@ void set_selected(bool on) { g_selected = on; }
 
 bool load_skin(const SkinDesc &desc) {
     if (!g_ready) return false;
+    if (g_orphan_atlas.id) {
+        LOG_ERROR("ui", "cannot load skin while a rejected atlas is retained");
+        return false;
+    }
     std::vector<unsigned char> body = read_file(desc.body_ttf), head = read_file(desc.head_ttf), icons = read_file(desc.icon_ttf);
     if (body.empty() || head.empty()) {
         LOG_WARN("ui", "skin fonts missing (%s, %s): keeping the bitmap font", desc.body_ttf ? desc.body_ttf : "-", desc.head_ttf ? desc.head_ttf : "-");
@@ -517,8 +529,21 @@ bool load_skin(const SkinDesc &desc) {
     make_sprites(alpha);
     std::vector<unsigned char> rgba_px((size_t)SKIN_AW * SKIN_AH * 4);
     for (size_t i = 0; i < alpha.size(); ++i) { rgba_px[i * 4] = rgba_px[i * 4 + 1] = rgba_px[i * 4 + 2] = 255; rgba_px[i * 4 + 3] = alpha[i]; }
+    rhi_texture_t replacement = rhi_texture_make(SKIN_AW, SKIN_AH, RHI_FMT_RGBA8,
+                                                  RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, rgba_px.data());
+    if (!replacement.id) {
+        LOG_ERROR("ui", "failed to create skin atlas");
+        return false;
+    }
     rhi_texture_destroy(&g_atlas);
-    g_atlas = rhi_texture_make(SKIN_AW, SKIN_AH, RHI_FMT_RGBA8, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, rgba_px.data());
+    if (g_atlas.id) {
+        LOG_ERROR("ui", "cannot replace retained UI atlas");
+        rhi_texture_destroy(&replacement);
+        if (replacement.id) g_orphan_atlas = replacement;
+        return false;
+    }
+    g_atlas = replacement;
+    g_atlas_source = std::move(rgba_px);
     ATLAS_WIDTH = SKIN_AW; ATLAS_HEIGHT = SKIN_AH;
     for (int i = 0; i < FONT_COUNT; ++i) g_face[i] = faces[i];
     g_icons.swap(glyphs);
@@ -554,16 +579,25 @@ void draw_triangle(mu_Context *ctx, float x0, float y0, float x1, float y1, floa
 
 int image_make(int w, int h, const unsigned char *rgba) {
     if (!g_ready || w <= 0 || h <= 0 || !rgba) return 0;
+    if ((size_t)w > std::numeric_limits<size_t>::max() / 4 / (size_t)h) {
+        LOG_ERROR("ui", "image dimensions overflow");
+        return 0;
+    }
     rhi_texture_t t = rhi_texture_make(w, h, RHI_FMT_RGBA8, RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, rgba);
     if (!t.id) return 0;
+    ImageSource source;
+    source.w = w; source.h = h;
+    source.pixels.assign(rgba, rgba + (size_t)w * (size_t)h * 4);
     for (size_t i = 1; i < g_images.size(); ++i)
-        if (!g_images[i].id) { g_images[i] = t; return (int)i; }
+        if (!g_images[i].id) { g_images[i] = t; g_image_sources[i] = std::move(source); return (int)i; }
     g_images.push_back(t);
+    g_image_sources.push_back(std::move(source));
     return (int)g_images.size() - 1;
 }
 void image_free(int image) {
     if (image <= 0 || (size_t)image >= g_images.size() || !g_images[image].id) return;
     rhi_texture_destroy(&g_images[image]);
+    if (!g_images[image].id) g_image_sources[image] = {};
 }
 void draw_image(mu_Context *ctx, int image, mu_Rect r, float u0, float v0, float u1, float v1, mu_Color tint) {
     if (!ctx || image <= 0) return;
@@ -576,24 +610,10 @@ void draw_image(mu_Context *ctx, int image, mu_Rect r, float u0, float v0, float
     if (clipped) mu_set_clip(ctx, mu_rect(0, 0, 0x1000000, 0x1000000));
 }
 
-bool init() {
-    if (g_ready) return true;
-    bool images_remain = false;
-    for (size_t i = 1; i < g_images.size(); ++i) images_remain |= g_images[i].id != 0;
-    if (g_atlas.id || g_prg.id || g_img_prg.id || g_geo.vao || g_verts || images_remain) {
-        LOG_ERROR("ui", "cannot initialize UI while previous renderer resources remain");
-        return false;
-    }
-    // the alpha sheet as RGBA: white everywhere, the sheet's value as alpha
-    mare_ui_atlas_size(&ATLAS_WIDTH, &ATLAS_HEIGHT);
-    mare_ui_atlas_ids(&ATLAS_WHITE, &ATLAS_FONT);
-    atlas = mare_ui_atlas_rects();
-    const unsigned char *atlas_texture = mare_ui_atlas_pixels();
-    static unsigned char rgba_px[128 * 128 * 4];
-    for (int i = 0; i < ATLAS_WIDTH * ATLAS_HEIGHT; ++i) {
-        rgba_px[i * 4 + 0] = 255; rgba_px[i * 4 + 1] = 255; rgba_px[i * 4 + 2] = 255; rgba_px[i * 4 + 3] = atlas_texture[i];
-    }
-    g_atlas = rhi_texture_make(ATLAS_WIDTH, ATLAS_HEIGHT, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, rgba_px);
+static bool create_renderer() {
+    g_atlas = rhi_texture_make(ATLAS_WIDTH, ATLAS_HEIGHT, RHI_FMT_RGBA8,
+                               g_skin ? RHI_FILTER_LINEAR : RHI_FILTER_NEAREST, RHI_WRAP_CLAMP,
+                               g_atlas_source.data());
     if (!g_atlas.id) {
         LOG_ERROR("ui", "failed to create UI atlas");
         return false;
@@ -608,30 +628,49 @@ bool init() {
     g_prg = rhi_pipeline_make(&pd);
     if (!g_prg.id) {
         LOG_ERROR("ui", "failed to create UI atlas pipeline");
-        shutdown();
         return false;
     }
     pd.fs = IMG_FS;
     g_img_prg = rhi_pipeline_make(&pd);
     if (!g_img_prg.id) {
         LOG_ERROR("ui", "failed to create UI image pipeline");
-        shutdown();
         return false;
     }
 
-    g_verts = (float *)malloc((size_t)MAX_VERTS * VFLOATS * sizeof(float));
+    if (!g_verts) g_verts = (float *)malloc((size_t)MAX_VERTS * VFLOATS * sizeof(float));
     if (!g_verts) {
         LOG_ERROR("ui", "failed to allocate UI vertex buffer");
-        shutdown();
         return false;
     }
     g_geo = rhi_geometry_make(&layout, g_verts, 6, nullptr, 0);   // grown by geometry_update
     if (!g_geo.vao) {
         LOG_ERROR("ui", "failed to create UI geometry");
+        return false;
+    }
+    return true;
+}
+
+bool init() {
+    if (g_ready) return true;
+    bool images_remain = false;
+    for (size_t i = 1; i < g_images.size(); ++i) images_remain |= g_images[i].id != 0;
+    if (g_recovery_active || g_atlas.id || g_orphan_atlas.id || g_prg.id || g_img_prg.id || g_geo.vao || g_verts || images_remain) {
+        LOG_ERROR("ui", "cannot initialize UI while previous renderer resources remain");
+        return false;
+    }
+    mare_ui_atlas_size(&ATLAS_WIDTH, &ATLAS_HEIGHT);
+    mare_ui_atlas_ids(&ATLAS_WHITE, &ATLAS_FONT);
+    atlas = mare_ui_atlas_rects();
+    const unsigned char *atlas_texture = mare_ui_atlas_pixels();
+    g_atlas_source.resize((size_t)ATLAS_WIDTH * ATLAS_HEIGHT * 4);
+    for (int i = 0; i < ATLAS_WIDTH * ATLAS_HEIGHT; ++i) {
+        g_atlas_source[i * 4] = g_atlas_source[i * 4 + 1] = g_atlas_source[i * 4 + 2] = 255;
+        g_atlas_source[i * 4 + 3] = atlas_texture[i];
+    }
+    if (!create_renderer()) {
         shutdown();
         return false;
     }
-
     mu_init(&g_ctx);
     g_ctx.text_width = text_width_cb;
     g_ctx.text_height = text_height_cb;
@@ -645,13 +684,70 @@ void shutdown() {
     if (g_prg.id) rhi_pipeline_destroy(&g_prg);
     if (g_img_prg.id) rhi_pipeline_destroy(&g_img_prg);
     if (g_atlas.id) rhi_texture_destroy(&g_atlas);
+    if (g_orphan_atlas.id) rhi_texture_destroy(&g_orphan_atlas);
     for (size_t i = 1; i < g_images.size(); ++i) if (g_images[i].id) rhi_texture_destroy(&g_images[i]);
     bool images_remain = false;
     for (size_t i = 1; i < g_images.size(); ++i) images_remain |= g_images[i].id != 0;
-    if (!images_remain) g_images.assign(1, rhi_texture_t{});
+    if (!images_remain) {
+        g_images.assign(1, rhi_texture_t{});
+        g_image_sources.assign(1, ImageSource{});
+    }
     free(g_verts); g_verts = nullptr;
     g_skin = false;
     g_ready = false;
+    g_atlas_source.clear();
+    g_recovery_active = g_recovery_was_ready = false;
+}
+
+bool release_for_recovery() {
+    if (!g_recovery_active) {
+        g_recovery_active = true;
+        g_recovery_was_ready = g_ready;
+    }
+    g_ready = false;
+    if (g_geo.vao) rhi_geometry_free(&g_geo);
+    if (g_prg.id) rhi_pipeline_destroy(&g_prg);
+    if (g_img_prg.id) rhi_pipeline_destroy(&g_img_prg);
+    if (g_atlas.id) rhi_texture_destroy(&g_atlas);
+    if (g_orphan_atlas.id) rhi_texture_destroy(&g_orphan_atlas);
+    for (size_t i = 1; i < g_images.size(); ++i)
+        if (g_images[i].id) rhi_texture_destroy(&g_images[i]);
+    bool remaining = g_geo.vao || g_prg.id || g_img_prg.id || g_atlas.id || g_orphan_atlas.id;
+    for (size_t i = 1; i < g_images.size(); ++i) remaining |= g_images[i].id != 0;
+    if (remaining) LOG_ERROR("ui", "renderer resources retained during recovery");
+    return !remaining;
+}
+
+bool restore_after_recovery() {
+    if (!g_recovery_active) return true;
+    if (!g_recovery_was_ready) {
+        g_recovery_active = false;
+        return true;
+    }
+    if ((g_atlas.id || g_prg.id || g_img_prg.id || g_geo.vao) &&
+        !(g_atlas.id && g_prg.id && g_img_prg.id && g_geo.vao)) {
+        if (!release_for_recovery()) return false;
+    }
+    if (!g_atlas.id && !g_prg.id && !g_img_prg.id && !g_geo.vao) {
+        if (!create_renderer()) {
+            release_for_recovery();
+            return false;
+        }
+    }
+    for (size_t i = 1; i < g_images.size(); ++i) {
+        const ImageSource &source = g_image_sources[i];
+        if (!source.pixels.empty() && !g_images[i].id) {
+            g_images[i] = rhi_texture_make(source.w, source.h, RHI_FMT_RGBA8,
+                                           RHI_FILTER_LINEAR, RHI_WRAP_CLAMP, source.pixels.data());
+            if (!g_images[i].id) {
+                LOG_ERROR("ui", "failed to restore image %zu", i);
+                return false;
+            }
+        }
+    }
+    g_ready = true;
+    g_recovery_active = g_recovery_was_ready = false;
+    return true;
 }
 
 void feed(const platform::Input &in, int window_w, int window_h) {
@@ -737,6 +833,13 @@ void end_and_draw_to_target(const rhi_target_t *target) {
         return;
     }
     end_and_draw_into(target->w, target->h, target);
+}
+
+void end_without_draw() {
+    if (!g_ready) return;
+    mu_end(&g_ctx);              // layout, hover and focus still run: only the draw is skipped
+    g_quads_last = 0;
+    g_bb_last[0] = g_bb_last[1] = 1e9f; g_bb_last[2] = g_bb_last[3] = -1e9f;
 }
 
 }  // namespace mare::ui

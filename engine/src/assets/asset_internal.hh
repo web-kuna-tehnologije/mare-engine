@@ -48,15 +48,20 @@ typedef struct matres_t { float color[3], rough, metal, slot; int bake_tex, imag
 
 typedef struct texpass_t { texbake_t *tex; } texpass_t;
 
-typedef struct asset_upload_arg_t { asset_t *a; int lod; unsigned long long generation; } asset_upload_arg_t;
-
 namespace mare::assets { class AssetRegistry; }
+
+typedef struct asset_upload_arg_t {
+    mare::assets::AssetRegistry *owner;
+    asset_t *a;
+    int lod;
+    unsigned long long generation;
+} asset_upload_arg_t;
 
 typedef struct asset_job_t {
     mare::assets::AssetRegistry *owner;
     asset_t *a;                           // the registry entry, touched only by the commit stage
     asset_t  tmp;                         // private copy the build works on
-    char     path[ASSET_MAX_LODS][ASSET_PATH * 2];
+    char     path[ASSET_MAX_LODS][ASSET_SOURCE_PATH];
     int      model_of[ASSET_MAX_LODS], nfiles;
     unsigned char *bytes[ASSET_MAX_LODS]; size_t size[ASSET_MAX_LODS];
     double   t0;
@@ -69,6 +74,7 @@ namespace mare::assets {
 
 class AssetRegistry {
 public:
+    ~AssetRegistry();
     int      registry_load(const char *manifest_path);
     enum class OverrideKind { None, City, Ship };
     int      register_desc(const char *desc_path, OverrideKind kind = OverrideKind::None);
@@ -83,10 +89,13 @@ public:
     void     unload(asset_t *a);
     void     unload_all(void);
     unsigned generation(void);
+    unsigned type_generation(asset_type_t type);
     int      loading_count(void);
     void     pipeline_counts(int *io, int *decode, int *commit, int *upload);
     void     set_upload_hook(void (*hook)(asset_t *a, int lod));
     void     stop_streaming();
+    bool     can_resume_streaming();
+    bool     resume_streaming(void (*hook)(asset_t *a, int lod));
     bool     streaming_stopped() const { return stopping.load(std::memory_order_acquire); }
     void     upload_lod(asset_t *a, int lod);
     void     lod0_trim(double idle_s);
@@ -109,8 +118,11 @@ private:
     int nassets = 0;
     char asset_root_path[ASSET_PATH] = {};
     unsigned asset_gen = 0;   // (not "generation": v3 has a global of that name in the unity build)
+    unsigned asset_type_gen[ASSET_TYPE_COUNT] = {};
+    void bump_generation(asset_type_t type);
     void (*upload_hook)(asset_t *a, int lod) = nullptr;
     std::atomic<bool> stopping{false};
+    std::atomic<unsigned> in_flight{0};
     size_t lod_trimmed_bytes = 0;
 
     static int asset_str_icontains(const char *hay, const char *needle);
@@ -129,14 +141,14 @@ private:
     static int asset_build_lod(asset_t *a, int li, gltf_model_t *m, const float *pivot, float scale, texbake_t *tex, int *ntex);
     static void asset_tex_decode_range(void *arg, int begin, int end, int slot);
     static void asset_tex_prepass(asset_t *a, gltf_model_t *models, const int *model_of, texbake_t *tex, int *ntex);
-    static int asset_build_models(asset_t *a, gltf_model_t *models, int *model_of);
+    static int asset_build_models(asset_t *a, gltf_model_t *models, int *model_of,
+                                  const char (*paths)[ASSET_SOURCE_PATH]);
     static unsigned char *asset_read_bin(const char *path, size_t *n);
     void asset_stage_upload(void *p);
     void asset_stage_commit(void *p);
     static void asset_stage_build(void *p);
     static void asset_stage_read(void *p);
-    // jobs_submit entry points for the stages that touch registry state: plain void* callbacks
-    // that forward to the singleton
+    // Jobs retain their owning registry; it must outlive the job drain.
     static void cb_stage_upload(void *p);
     static void cb_stage_commit(void *p);
 };
@@ -145,6 +157,17 @@ private:
 AssetRegistry &registry();
 // the derived normal map of an albedo (asset_import.cc); asset_stream.cc re-derives it on reload
 void asset_normal_from_albedo(const asset_image_t *src, asset_image_t *out, float strength);
+// MARE_ASSET_TEXTURE_MAX (default 2048, 0 = unlimited) and the RGB box reduction that applies it;
+// false only when the reduced image cannot be allocated (the input is then left unchanged)
+int  asset_texture_max_dim(void);
+void asset_texture_max_dim_set(int texels);
+bool asset_image_cap(asset_image_t *image, int max_dim);
+// generated LOD ladder for a single heavy LOD (asset_autolod.hh); MARE_ASSET_AUTO_LOD sets the
+// minimum LOD 0 triangles (0 = off). Returns the number of levels added.
+int  asset_auto_lod_min_tris(void);
+int  asset_generate_lods(asset_t *a, int min_tris);
+// the same through the on-disk cache in `dir` (asset_import.cc; null or empty = no cache)
+int  asset_generate_lods_cached(asset_t *a, int min_tris, const char *dir);
 // free the embedded albedo / derived normal an asset still holds (asset_stream.cc)
 void asset_images_free(asset_t *a);
 }  // namespace mare::assets

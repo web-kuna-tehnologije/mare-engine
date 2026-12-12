@@ -74,7 +74,9 @@ int  diag_level_parse(const char *name);          // "warn" -> LOG_WARN, -1 if u
 // in-memory ring (newest last)
 #define LOG_RING 512
 int  diag_log_count(void);                       // records currently in the ring
-const log_record_t *diag_log_get(int i);         // 0 = oldest
+// 0 = oldest. Returns a per-thread copy, valid until the same index is read again
+// on this thread. Counts and separate reads need not describe one atomic snapshot.
+const log_record_t *diag_log_get(int i);
 unsigned long long diag_log_total(void);         // records ever logged
 int  diag_level_count(int level);                // records ever logged at this level
 

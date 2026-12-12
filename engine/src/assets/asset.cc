@@ -13,6 +13,8 @@
 //   asset_internal.hh what the three share
 
 #include "asset_internal.hh"
+#include <algorithm>
+#include <vector>
 
 float asset_lod_bias = 1.f;   // global LOD quality knob, see asset.h
 
@@ -32,8 +34,12 @@ AssetRegistry &registry() {
     return implicit;
 }
 
-void AssetRegistry::cb_stage_upload(void *p) { registry().asset_stage_upload(p); }
-void AssetRegistry::cb_stage_commit(void *p) { registry().asset_stage_commit(p); }
+void AssetRegistry::cb_stage_upload(void *p) {
+    static_cast<asset_upload_arg_t *>(p)->owner->asset_stage_upload(p);
+}
+void AssetRegistry::cb_stage_commit(void *p) {
+    static_cast<asset_job_t *>(p)->owner->asset_stage_commit(p);
+}
 
 
 // --------------------------------------------------------------------------
@@ -93,7 +99,11 @@ int AssetRegistry::desc_parse(const char *json, size_t n, const char *dir, asset
     d->scale_factor = 1;
     snprintf(d->dir, sizeof d->dir, "%s", dir ? dir : ".");
     gjson_t j;
-    if (gjson_parse(&j, json, (int)n) < 0 || j.t[0].type != JS_OBJ) { free(j.t); DFAIL("descriptor is not a JSON object"); }
+    int parsed = gjson_parse(&j, json, (int)n);
+    if (parsed < 0 || j.t[0].type != JS_OBJ) {
+        free(j.t);
+        DFAIL("%s", parsed == -2 ? "cannot allocate descriptor JSON tokens" : "descriptor is not a JSON object");
+    }
     int ok = 0;
     jstrcpy(&j, jget(&j, 0, "name"), d->name, sizeof d->name);
     jstrcpy(&j, jget(&j, 0, "role"), d->role, sizeof d->role);
@@ -288,7 +298,12 @@ int AssetRegistry::registry_load(const char *manifest_path) {
     if (!json) { LOG_WARN("asset", "no asset manifest at %s (authored assets disabled)", manifest_path); return 0; }
     gjson_t j;
     int count = 0;
-    if (gjson_parse(&j, json, (int)n) < 0) { LOG_ERROR("asset", "%s: invalid JSON", manifest_path); goto done; }
+    int parsed = gjson_parse(&j, json, (int)n);
+    if (parsed < 0) {
+        LOG_ERROR("asset", "%s: %s", manifest_path,
+                  parsed == -2 ? "cannot allocate JSON tokens" : "invalid JSON");
+        goto done;
+    }
     {
         char dir[ASSET_PATH]; asset_path_dir(manifest_path, dir, sizeof dir);
         int list = jget(&j, 0, "assets");
@@ -376,6 +391,7 @@ int      asset_register_desc(const char *desc_path) { return mare::assets::regis
 int      asset_register_city_override(const char *desc_path) { return mare::assets::registry().register_desc(desc_path, mare::assets::AssetRegistry::OverrideKind::City); }
 int      asset_register_ship_override(const char *desc_path) { return mare::assets::registry().register_desc(desc_path, mare::assets::AssetRegistry::OverrideKind::Ship); }
 int      asset_count(void) { return mare::assets::registry().count(); }
+void     asset_set_texture_max_dim(int texels) { mare::assets::asset_texture_max_dim_set(texels); }
 asset_t *asset_at(int index) { return mare::assets::registry().at(index); }
 asset_t *asset_find(const char *name) { return mare::assets::registry().find(name); }
 asset_t *asset_get_role(asset_type_t type, const char *role) { return mare::assets::registry().get_role(type, role); }
@@ -386,7 +402,10 @@ int      asset_load(asset_t *a) { return mare::assets::registry().load(a); }
 void     asset_unload(asset_t *a) { mare::assets::registry().unload(a); }
 void     asset_unload_all(void) { mare::assets::registry().unload_all(); }
 void     asset_stop_streaming(void) { mare::assets::registry().stop_streaming(); }
+int      asset_can_resume_streaming(void) { return mare::assets::registry().can_resume_streaming() ? 1 : 0; }
+int      asset_resume_streaming(void (*hook)(asset_t *a, int lod)) { return mare::assets::registry().resume_streaming(hook) ? 1 : 0; }
 unsigned asset_generation(void) { return mare::assets::registry().generation(); }
+unsigned asset_type_generation(asset_type_t type) { return mare::assets::registry().type_generation(type); }
 int      asset_loading_count(void) { return mare::assets::registry().loading_count(); }
 void     asset_pipeline_counts(int *io, int *decode, int *commit, int *upload) { mare::assets::registry().pipeline_counts(io, decode, commit, upload); }
 void     asset_set_upload_hook(void (*hook)(asset_t *a, int lod)) { mare::assets::registry().set_upload_hook(hook); }
@@ -396,6 +415,25 @@ size_t   asset_lod0_trimmed_bytes(void) { return mare::assets::registry().lod0_t
 void     asset_free_cpu(asset_t *a, int lod) { mare::assets::registry().free_cpu(a, lod); }
 size_t   asset_cpu_bytes(void) { return mare::assets::registry().cpu_bytes(); }
 size_t   asset_gpu_bytes(void) { return mare::assets::registry().gpu_bytes(); }
+void     asset_log_gpu_top(int count) {
+    std::vector<const asset_t *> uploaded;
+    size_t total = 0;
+    for (int i = 0; i < asset_count(); ++i) {
+        const asset_t *a = asset_at(i);
+        if (a && a->gpu_bytes) { uploaded.push_back(a); total += a->gpu_bytes; }
+    }
+    std::sort(uploaded.begin(), uploaded.end(), [](const asset_t *x, const asset_t *y) { return x->gpu_bytes > y->gpu_bytes; });
+    LOG_INFO("asset", "asset GPU geometry: %zu MB in %zu assets; largest %d follow (vertex %zu B, index 4 B)",
+             total >> 20, uploaded.size(), count, (size_t)ASSET_VERT_FLOATS * sizeof(float));
+    for (int i = 0; i < count && i < (int)uploaded.size(); ++i) {
+        const asset_t *a = uploaded[i];
+        char lods[160] = ""; size_t used = 0;
+        for (int l = 0; l < a->nlods && used + 32 < sizeof lods; ++l)
+            used += (size_t)snprintf(lods + used, sizeof lods - used, "%s%d:%dv/%dt%s", l ? " " : "", l,
+                                     a->lod[l].nverts, a->lod[l].nidx / 3, a->lod[l].gpu ? "" : "(-)");
+        LOG_INFO("asset", "  %-32s %6.1f MB  LODs %s", a->desc.name, a->gpu_bytes / 1048576.0, lods);
+    }
+}
 const char *asset_root(void) { return mare::assets::registry().root(); }
 void     asset_free_images(asset_t *a) { if (a) { size_t b = (size_t)a->albedo.w * a->albedo.h * 3 + (size_t)a->normal.w * a->normal.h * 3; mare::assets::asset_images_free(a); if (a->cpu_bytes >= b) a->cpu_bytes -= b; } }
 int      asset_embedded_textures_default(void) { static int v = -1; if (v < 0) { const char *e = getenv("MARE_TEX_EMBEDDED"); v = e ? atoi(e) != 0 : 1; } return v; }

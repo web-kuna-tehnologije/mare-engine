@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <climits>
+#include <cstdint>
 
 extern "C" {
 #include "gltf.h"
@@ -39,6 +41,7 @@ namespace mare::assets {
 class Gltf {
 public:
     int  load_file(const char *path, gltf_model_t *m);
+    int  load_file_from_dir(const char *path, const char *base_dir, gltf_model_t *m);
     int  load_memory(const void *data, size_t size, const char *dir, gltf_model_t *m);
     void release(gltf_model_t *m);
 
@@ -57,7 +60,7 @@ private:
     static void mat_mul(float *out, const float *a, const float *b);
     static void gltf_node_matrix(const gjson_t *j, int node, float *m);
     static void *gpush(void **v, int *n, int *cap, size_t elem, int add);
-    static void bake_grow_verts(bake_t *bk, int add);
+    static int bake_grow_verts(bake_t *bk, int add);
     static int gltf_bake_mesh(gld_t *g, bake_t *bk, int mesh_index, const float *M, const char *node_name);
     static int gltf_bake_node(gld_t *g, bake_t *bk, int node_index, const float *parent, int depth);
     static int gltf_parse(gld_t *g, const char *json, size_t json_len);
@@ -80,7 +83,8 @@ int Gltf::b64val(char c) {
 }
 unsigned char *Gltf::b64_decode(const char *s, int n, size_t *out_n) {
     unsigned char *out = (unsigned char *)malloc((size_t)n / 4 * 3 + 3);
-    size_t o = 0; int acc = 0, bits = 0;
+    if (!out) return NULL;
+    size_t o = 0; unsigned acc = 0; int bits = 0;
     for (int i = 0; i < n; ++i) {
         int v = b64val(s[i]);
         if (v < 0) { if (s[i] == '=') break; continue; }
@@ -97,6 +101,7 @@ unsigned char *Gltf::read_whole_file(const char *path, size_t *out_n) {
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     if (n < 0) { fclose(f); return NULL; }
     unsigned char *data = (unsigned char *)malloc((size_t)n + 1);
+    if (!data) { fclose(f); return NULL; }
     size_t rd = fread(data, 1, (size_t)n, f);
     fclose(f);
     if (rd != (size_t)n) { free(data); return NULL; }
@@ -120,6 +125,7 @@ gbuf_t *Gltf::gltf_buffer(gld_t *g, int index) {
         if (!comma) return NULL;
         g->buf[index].data = b64_decode(comma + 1, (int)(n - (comma + 1 - s)), &g->buf[index].size);
         g->buf[index].owned = 1;
+        if (!g->buf[index].data) { gfail(g, "cannot allocate glTF buffer%s", NULL); return NULL; }
         return &g->buf[index];
     }
     if (!g->dir) return NULL;
@@ -162,7 +168,10 @@ const unsigned char *Gltf::gltf_accessor(gld_t *g, int ai, int *count, int *comp
     int v = jat(j, g->views, jint(j, jget(j, a, "bufferView"), -1));
     if (v < 0) return NULL;
     gbuf_t *buf = gltf_buffer(g, jint(j, jget(j, v, "buffer"), 0));
-    if (!buf) { gfail(g, "buffer data missing (external .bin not found or bad data: uri)%s", NULL); return NULL; }
+    if (!buf) {
+        if (!g->m->error[0]) gfail(g, "buffer data missing (external .bin not found or bad data: uri)%s", NULL);
+        return NULL;
+    }
     size_t off = (size_t)jint(j, jget(j, v, "byteOffset"), 0) + (size_t)jint(j, jget(j, a, "byteOffset"), 0);
     *stride = jint(j, jget(j, v, "byteStride"), 0);
     if (!*stride) *stride = csz * *comps;
@@ -200,6 +209,7 @@ int Gltf::gltf_read_indices(gld_t *g, int ai, unsigned **out) {   // returns cou
     const unsigned char *p = gltf_accessor(g, ai, &count, &comps, &ctype, &stride);
     if (!p || comps != 1) return 0;
     unsigned *idx = (unsigned *)malloc((size_t)count * 4);
+    if (!idx) { gfail(g, "cannot allocate glTF indices%s", NULL); return 0; }
     for (int i = 0; i < count; ++i, p += stride) {
         switch (ctype) {
             case 5121: idx[i] = p[0]; break;
@@ -248,21 +258,37 @@ void Gltf::gltf_node_matrix(const gjson_t *j, int node, float *m) {
 // scene bake
 
 void *Gltf::gpush(void **v, int *n, int *cap, size_t elem, int add) {   // grow-append, returns first new slot
-    if (*n + add > *cap) { *cap = *cap ? *cap : 64; while (*cap < *n + add) *cap *= 2; *v = realloc(*v, (size_t)*cap * elem); }
+    if (add < 0 || *n > INT_MAX - add) return NULL;
+    if (*n + add > *cap) {
+        int next = *cap ? *cap : 64;
+        while (next < *n + add) {
+            if (next > INT_MAX / 2) { next = *n + add; break; }
+            next *= 2;
+        }
+        if ((size_t)next > SIZE_MAX / elem) return NULL;
+        void *grown = realloc(*v, (size_t)next * elem);
+        if (!grown) return NULL;
+        *v = grown; *cap = next;
+    }
     void *p = (char *)*v + (size_t)*n * elem;
     *n += add;
     return p;
 }
 
-void Gltf::bake_grow_verts(bake_t *bk, int add) {
+int Gltf::bake_grow_verts(bake_t *bk, int add) {
     if (bk->nverts + add > bk->vcap) {
-        bk->vcap = bk->vcap ? bk->vcap : 1024;
-        while (bk->vcap < bk->nverts + add) bk->vcap *= 2;
-        bk->pos = (float *)realloc(bk->pos, (size_t)bk->vcap * 12);
-        bk->nrm = (float *)realloc(bk->nrm, (size_t)bk->vcap * 12);
-        bk->col = (float *)realloc(bk->col, (size_t)bk->vcap * 12);
-        bk->uv  = (float *)realloc(bk->uv,  (size_t)bk->vcap * 8);
+        int capacity = bk->vcap ? bk->vcap : 1024;
+        while (capacity < bk->nverts + add) capacity *= 2;
+        auto grow = [capacity](float *&p, size_t stride) {
+            float *next = (float *)realloc(p, (size_t)capacity * stride);
+            if (!next) return false;
+            p = next; return true;
+        };
+        if (!grow(bk->pos, 12) || !grow(bk->nrm, 12) ||
+            !grow(bk->col, 12) || !grow(bk->uv, 8)) return 0;
+        bk->vcap = capacity;
     }
+    return 1;
 }
 
 int Gltf::gltf_bake_mesh(gld_t *g, bake_t *bk, int mesh_index, const float *M, const char *node_name) {
@@ -283,10 +309,10 @@ int Gltf::gltf_bake_mesh(gld_t *g, bake_t *bk, int mesh_index, const float *M, c
         int count, comps, ctype, stride;
         if (!gltf_accessor(g, jint(j, a_pos, -1), &count, &comps, &ctype, &stride))
             return g->m->error[0] ? 0 : gfail(g, "mesh '%s' has a broken POSITION accessor", mesh_name);
-        if (bk->nverts + count > GLTF_MAX_VERTS) return gfail(g, "model exceeds the vertex budget%s", NULL);
+        if (count < 0 || count > GLTF_MAX_VERTS - bk->nverts) return gfail(g, "model exceeds the vertex budget%s", NULL);
 
         int base = bk->nverts;
-        bake_grow_verts(bk, count);
+        if (!bake_grow_verts(bk, count)) return gfail(g, "cannot allocate glTF vertex streams%s", NULL);
         float *pos = bk->pos + base*3, *nrm = bk->nrm + base*3, *col = bk->col + base*3, *uv = bk->uv + base*2;
         bk->nverts += count;
 
@@ -331,6 +357,7 @@ int Gltf::gltf_bake_mesh(gld_t *g, bake_t *bk, int mesh_index, const float *M, c
         } else {
             nidx = count;
             pidx = (unsigned *)malloc((size_t)nidx * 4);
+            if (!pidx) return gfail(g, "cannot allocate glTF indices%s", NULL);
             for (int i = 0; i < nidx; ++i) pidx[i] = (unsigned)i;
         }
         if (nidx % 3) { free(pidx); return gfail(g, "mesh '%s' index count is not a multiple of 3", mesh_name); }
@@ -339,6 +366,7 @@ int Gltf::gltf_bake_mesh(gld_t *g, bake_t *bk, int mesh_index, const float *M, c
 
         int first = bk->nidx;
         unsigned *dst = (unsigned *)gpush((void **)&bk->idx, &bk->nidx, &bk->icap, 4, nidx);
+        if (!dst) { free(pidx); return gfail(g, "cannot allocate glTF index stream%s", NULL); }
         for (int i = 0; i < nidx; ++i) dst[i] = pidx[i] + (unsigned)base;
         free(pidx);
 
@@ -358,6 +386,7 @@ int Gltf::gltf_bake_mesh(gld_t *g, bake_t *bk, int mesh_index, const float *M, c
         }
 
         gltf_prim_t *pr = (gltf_prim_t *)gpush((void **)&bk->prims, &bk->nprims, &bk->pcap, sizeof *pr, 1);
+        if (!pr) return gfail(g, "cannot allocate glTF primitives%s", NULL);
         pr->material = jint(j, jget(j, prim, "material"), -1);
         pr->first_index = first; pr->nindices = nidx;
         memcpy(pr->mesh_name, mesh_name, sizeof pr->mesh_name);
@@ -391,7 +420,9 @@ int Gltf::gltf_bake_node(gld_t *g, bake_t *bk, int node_index, const float *pare
 
 int Gltf::gltf_parse(gld_t *g, const char *json, size_t json_len) {
     gltf_model_t *m = g->m;
-    if (gjson_parse(&g->j, json, (int)json_len) < 0) return gfail(g, "invalid JSON%s", NULL);
+    if (json_len > INT_MAX) return gfail(g, "glTF JSON exceeds parser limit%s", NULL);
+    int parsed = gjson_parse(&g->j, json, (int)json_len);
+    if (parsed < 0) return gfail(g, parsed == -2 ? "cannot allocate glTF JSON tokens%s" : "invalid JSON%s", NULL);
     const gjson_t *j = &g->j;
     g->buffers   = jget(j, 0, "buffers");
     g->views     = jget(j, 0, "bufferViews");
@@ -416,6 +447,7 @@ int Gltf::gltf_parse(gld_t *g, const char *json, size_t json_len) {
     m->nmats = jlen(j, g->materials);
     if (m->nmats) {
         m->mats = (gltf_material_t *)calloc((size_t)m->nmats, sizeof *m->mats);
+        if (!m->mats) return gfail(g, "cannot allocate glTF materials%s", NULL);
         for (int i = 0; i < m->nmats; ++i) {
             gltf_material_t *mt = &m->mats[i];
             int mat = jat(j, g->materials, i);
@@ -440,6 +472,7 @@ int Gltf::gltf_parse(gld_t *g, const char *json, size_t json_len) {
     m->nimages = jlen(j, g->images);
     if (m->nimages) {
         m->images = (gltf_image_t *)calloc((size_t)m->nimages, sizeof *m->images);
+        if (!m->images) return gfail(g, "cannot allocate glTF images%s", NULL);
         for (int i = 0; i < m->nimages; ++i) {
             gltf_image_t *im = &m->images[i];
             int img = jat(j, g->images, i);
@@ -450,8 +483,10 @@ int Gltf::gltf_parse(gld_t *g, const char *json, size_t json_len) {
             if (bv >= 0) {
                 gbuf_t *buf = gltf_buffer(g, jint(j, jget(j, bv, "buffer"), 0));
                 size_t off = (size_t)jint(j, jget(j, bv, "byteOffset"), 0), len = (size_t)jint(j, jget(j, bv, "byteLength"), 0);
-                if (!buf || off + len > buf->size) return gfail(g, "image '%s' bufferView is out of range", im->name);
+                if (!buf || off > buf->size || len > buf->size - off)
+                    return g->m->error[0] ? 0 : gfail(g, "image '%s' bufferView is out of range", im->name);
                 im->data = (unsigned char *)malloc(len ? len : 1);
+                if (!im->data) return gfail(g, "cannot allocate glTF image '%s'", im->name);
                 memcpy(im->data, buf->data + off, len);
                 im->size = len;
             } else if (uri >= 0) {
@@ -460,6 +495,7 @@ int Gltf::gltf_parse(gld_t *g, const char *json, size_t json_len) {
                     const char *comma = (const char *)memchr(s, ',', (size_t)n);
                     if (!comma) return gfail(g, "image '%s' has a malformed data: uri", im->name);
                     im->data = b64_decode(comma + 1, (int)(n - (comma + 1 - s)), &im->size);
+                    if (!im->data) return gfail(g, "cannot allocate glTF image '%s'", im->name);
                     const char *semi = (const char *)memchr(s, ';', (size_t)(comma - s));
                     if (semi && !im->mime[0]) snprintf(im->mime, sizeof im->mime, "%.*s", (int)(semi - s - 5), s + 5);
                 } else if (g->dir) {
@@ -545,6 +581,10 @@ done:
 }
 
 int Gltf::load_file(const char *path, gltf_model_t *m) {
+    return load_file_from_dir(path, NULL, m);
+}
+
+int Gltf::load_file_from_dir(const char *path, const char *base_dir, gltf_model_t *m) {
     memset(m, 0, sizeof *m);
     size_t size;
     unsigned char *data = read_whole_file(path, &size);
@@ -552,7 +592,7 @@ int Gltf::load_file(const char *path, gltf_model_t *m) {
     char dir[512];
     snprintf(dir, sizeof dir, "%s", path);
     mare::platform::sys::path_dirname(dir);   // 0.23.3: one answer on every platform
-    int ok = load_memory(data, size, dir, m);
+    int ok = load_memory(data, size, base_dir ? base_dir : dir, m);
     free(data);
     return ok;
 }
@@ -560,7 +600,7 @@ int Gltf::load_file(const char *path, gltf_model_t *m) {
 void Gltf::release(gltf_model_t *m) {
     free(m->pos); free(m->nrm); free(m->col); free(m->uv);
     free(m->idx); free(m->prims); free(m->mats);
-    for (int i = 0; i < m->nimages; ++i) free(m->images[i].data);
+    if (m->images) for (int i = 0; i < m->nimages; ++i) free(m->images[i].data);
     free(m->images);
     memset(m, 0, sizeof *m);
 }
@@ -570,6 +610,7 @@ void Gltf::release(gltf_model_t *m) {
 // C ABI (gltf.h) for the unported callers
 extern "C" {
 int  gltf_load_file(const char *path, gltf_model_t *m) { return mare::assets::gltf().load_file(path, m); }
+int  gltf_load_file_from_dir(const char *path, const char *dir, gltf_model_t *m) { return mare::assets::gltf().load_file_from_dir(path, dir, m); }
 int  gltf_load_memory(const void *data, size_t size, const char *dir, gltf_model_t *m) { return mare::assets::gltf().load_memory(data, size, dir, m); }
 void gltf_free(gltf_model_t *m) { mare::assets::gltf().release(m); }
 }

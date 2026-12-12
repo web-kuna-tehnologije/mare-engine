@@ -37,10 +37,13 @@ public:
     WorkerPool(const WorkerPool &) = delete;
     WorkerPool &operator=(const WorkerPool &) = delete;
 
-    // nworkers < 0: MARE_JOBS env or (hardware cores - 1); 0 = synchronous mode.
+    // nworkers < 0: MARE_JOBS env or (hardware cores - 1); 0 = synchronous mode
+    // except foreign MAIN submissions, which the owner must drain.
     // Returns the worker count. The calling thread becomes the main/render thread.
+    // If any OS thread cannot be created, partial threads are joined and the
+    // logged failure falls back to synchronous execution.
     int  start(int nworkers = -1);
-    void stop();                                     // joins, drains pool/IO, completes MAIN counters
+    void stop();                                     // owner thread, producers stopped, resources alive
 
     int  worker_count() const { return nworkers_; }
     int  slot_count() const { return slots_; }
@@ -110,7 +113,7 @@ private:
 
     // gen/in_use are atomic so that resolving a handle never races with another thread
     // allocating or releasing a different handle in the same slab.
-    struct CounterSlot { std::atomic<int> pending; std::atomic<unsigned> gen; std::atomic<bool> in_use; };
+    struct CounterSlot { std::atomic<int> pending{0}; std::atomic<unsigned> gen{1}; std::atomic<bool> in_use{false}; };
 
     CounterSlot *slot_of(job_counter_t c) const;
     void counters_init();
@@ -140,7 +143,7 @@ private:
     std::mutex              done_mutex_;             // waiters block here when there is nothing to help with
     std::condition_variable done_cv_;
 
-    std::mutex   counter_mutex_;
+    mutable std::mutex counter_mutex_;
     CounterSlot  counters_[MAX_COUNTERS];
     int          counter_free_[MAX_COUNTERS];
     int          counter_nfree_ = 0;
@@ -148,13 +151,13 @@ private:
     std::thread  workers_[MAX_WORKERS];
     std::thread  io_[IO_THREADS];
     int          nworkers_ = 0, nio_ = 0;
+    std::atomic<bool> started_{false};
     std::atomic<bool> threaded_{false};              // false before start, after stop, in sync mode
     std::atomic<bool> quit_{false};
     std::atomic<long long> outstanding_{0};
     std::thread::id   main_thread_;
 
     int              slots_ = 2;
-    std::atomic<int> next_slot_{0};
 
     std::atomic<long long> submitted_[JOB_LANE_COUNT] = {};
     std::atomic<long long> executed_[JOB_LANE_COUNT] = {};

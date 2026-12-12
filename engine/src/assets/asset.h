@@ -42,6 +42,7 @@ extern "C" {
 #define ASSET_MAX_LODS     6      // LOD0..LOD5 (tools/meshy_import.py); the selector allows one more level for the icon
 #define ASSET_MAX_MATRULES 8
 #define ASSET_PATH         256
+#define ASSET_SOURCE_PATH  (ASSET_PATH * 2)
 
 typedef enum asset_type_t  { ASSET_PROP, ASSET_BUILDING, ASSET_SHIP, ASSET_SHIP_PART, ASSET_TERRAIN, ASSET_TYPE_COUNT } asset_type_t;
 typedef enum asset_pivot_t { PIVOT_KEEP, PIVOT_CENTER, PIVOT_BASE_CENTER } asset_pivot_t;
@@ -120,15 +121,17 @@ typedef struct asset_t {
     size_t gpu_bytes;                     // what the renderer uploaded (asset_lod_t.gpu set by scene.c)
     double load_ms;
     double loaded_at;                     // diag_now() when it reached ASSET_LOADED (the trim's clock)
-    int    stage;                         // while LOADING, which lane holds it: 1 IO read, 2 DECODE build, 3 MAIN commit pending (dashboard only, written by the stage that finishes)
+    int    stage;                         // internal; use asset_loading_stage() to read while workers are active
     unsigned long long upload_generation; // invalidates queued upload jobs when this asset is unloaded
     int    reload_lod;                    // 1 + a trimmed LOD being restored; coarse GPU meshes remain drawable
     unsigned reload_failed;               // failed restore bits; do not retry every frame until unload
     int    tex_handle[3];                 // albedo, normal, optional packed surface; zero = not requested
     int    lod_tex_handle[ASSET_MAX_LODS][3];   // the same for a LOD with its own maps (desc.lod[l].maps)
     asset_image_t albedo, normal;         // uv_tex == 2: the embedded base colour and the derived normal map, until the renderer takes them
-    char   img_src[ASSET_PATH];           // 0.23.7 (478): the file and image index the embedded albedo was decoded from,
+    char   img_src[ASSET_SOURCE_PATH];    // file the embedded albedo was decoded from
+    char   img_src_dir[ASSET_PATH];       // base directory used to resolve external glTF resources
     int    img_src_index;                 //   so an evicted map can be produced again (asset_reload_image)
+    void  *img_source_owner;              // internal shared image-source state
     // 0.22.40: the hull's measured half-breadth by station and height (type == ship only).
     // sec[sx][sy] is max |z| over the verts in that (x, y) bin, in the asset's normalised model
     // units (the units of bmin/bmax); 0 where the hull has no geometry (above the sheer at that
@@ -158,6 +161,10 @@ int      asset_register_city_override(const char *desc_path);
 // Same startup-only safeguards, restricted to ships and ship parts.
 int      asset_register_ship_override(const char *desc_path);
 int      asset_count(void);
+// Largest edge, in texels, an embedded base-colour image keeps when it is decoded (0 = full
+// size). The game's texture-detail option sets it; MARE_ASSET_TEXTURE_MAX wins when set.
+// Applies to images decoded afterwards.
+void     asset_set_texture_max_dim(int texels);
 asset_t *asset_at(int index);
 asset_t *asset_find(const char *name);                     // registered asset, loaded or not
 asset_t *asset_get_role(asset_type_t type, const char *role);   // first asset of a type with this role that is LOADED; requests unloaded ones; NULL while loading / none / failed
@@ -167,11 +174,19 @@ int      asset_request_all(void);                          // request every regi
 int      asset_load(asset_t *a);                           // blocking: request + wait. 1 ok; 0 with a->error (idempotent). Main thread only.
 void     asset_unload(asset_t *a);                         // frees CPU data, back to ASSET_UNLOADED (waits for a load in flight)
 void     asset_unload_all(void);
-void     asset_stop_streaming(void);                       // stop new loads/uploads; cancel pending work before jobs_wait_idle
-unsigned asset_generation(void);                           // bumps whenever an asset finishes loading: caches keyed on asset availability (towns) include it in their signature
+void     asset_stop_streaming(void);                       // render thread: stop new loads/uploads; cancel pending work before jobs_wait_idle
+// After stop and job drain, verify all asset GPU state has been released.
+int      asset_can_resume_streaming(void);
+// Render thread, between frames, after stopping external producers, draining all
+// jobs and releasing scene asset meshes. Requires a live renderer and upload hook.
+// Returns 0 and stays stopped if streaming jobs or registry GPU meshes remain.
+int      asset_resume_streaming(void (*hook)(asset_t *a, int lod));
+unsigned asset_generation(void);                           // bumps on successful loads and unloads across all types
+unsigned asset_type_generation(asset_type_t type);        // same changes, restricted to one asset type
 int      asset_loading_count(void);                        // assets in flight right now (dashboard)
+int      asset_loading_stage(const asset_t *a);            // thread-safe stage snapshot: 0 idle, 1 IO, 2 decode, 3 commit
 void     asset_pipeline_counts(int *io, int *decode, int *commit, int *upload);   // in flight per stage, plus LOADED assets with LODs still waiting for the GPU (dashboard)
-void     asset_set_upload_hook(void (*hook)(asset_t *a, int lod));   // renderer: called on the MAIN lane for each LOD once an asset is LOADED
+void     asset_set_upload_hook(void (*hook)(asset_t *a, int lod));   // render thread; called on MAIN for each LOD once an asset is LOADED
 // Ask for one LOD to reach the GPU (idempotent; no-op once uploaded or already queued). The
 // commit queues every LOD but the finest this way, coarsest first; LOD 0 - which for an
 // imported scan is the original, only ever drawn when the object fills the screen - is left
@@ -188,6 +203,7 @@ size_t   asset_lod0_trimmed_bytes(void);   // freed this session (dashboard)
 void     asset_free_cpu(asset_t *a, int lod);              // renderer: drop the CPU copy after upload
 size_t   asset_cpu_bytes(void);                            // total held by the cache (CPU side)
 size_t   asset_gpu_bytes(void);                            // total uploaded by the renderer
+void     asset_log_gpu_top(int count);                     // log the assets holding the most uploaded geometry, with LOD sizes
 const char *asset_root(void);                              // resolved assets directory (MARE_ASSETS or game/assets up the tree)
 void     asset_free_images(asset_t *a);                    // 0.23.2: drop the CPU copies of albedo/normal once uploaded
 int      asset_embedded_textures_default(void);            // 0.23.2: 1 unless MARE_TEX_EMBEDDED=0 - ships keep their own textures instead of baking
@@ -200,13 +216,21 @@ float    asset_section_halfw(const asset_t *a, float tx, float ty);   // 0.22.40
 // albedo, 1 the derived normal map. Returns malloc'd RGB8 pixels (free()) or NULL. Synchronous:
 // it re-reads and re-parses one GLB, for the rare map the texture cache gave back and is asked for again.
 typedef struct asset_image_source_t {
-    char path[ASSET_PATH];
+    char path[ASSET_SOURCE_PATH];
+    char dir[ASSET_PATH];
     int image_index;
 } asset_image_source_t;
 // Snapshot is synchronized with streaming commits; the copy is safe to use on a decode worker.
 int      asset_image_source_snapshot(const asset_t *a, asset_image_source_t *source);
 unsigned char *asset_reload_image_from_source(const asset_image_source_t *source, int which, int *w, int *h);
 unsigned char *asset_reload_image(const asset_t *a, int which, int *w, int *h);
+// Render thread obtains a source for an asset owned by a live registry. The
+// returned pointer is borrowed; retain it before storing beyond registry
+// lifetime. Committed reloads update the same source.
+void    *asset_image_source_owner(asset_t *a);
+void     asset_image_source_retain(void *owner);
+void     asset_image_source_release(void *owner);
+unsigned char *asset_image_source_reload(void *owner, int which, int *w, int *h);
 float    asset_section_slice(const asset_t *a, float tx, float ty);   // 0.23.6: the exact slice, no fallback - 0 outside the hull at that height (decks)
 int      asset_section_deck(const asset_t *a, float tx, float *y);    // measured weather deck, retained after CPU upload/free
 int      asset_section_extent(const asset_t *a, float ty, float *x0, float *x1);   // 0.23.6: fore-and-aft extent of the slice at ty (0..1 along +x); 0 when none

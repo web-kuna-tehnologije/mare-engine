@@ -64,6 +64,8 @@ typedef struct gltf_model_t {
 // memory (`dir` resolves external buffers, NULL forbids them). Return 1 on success; on failure
 // return 0 with m->error describing the first problem. The model is zeroed first either way.
 int  gltf_load_file(const char *path, gltf_model_t *m);
+// Like gltf_load_file, but resolves external resources against dir when non-NULL.
+int  gltf_load_file_from_dir(const char *path, const char *dir, gltf_model_t *m);
 int  gltf_load_memory(const void *data, size_t size, const char *dir, gltf_model_t *m);
 void gltf_free(gltf_model_t *m);
 

@@ -629,7 +629,11 @@ int main(int argc, char **argv) {
     }
     rhi_set_native_window(window->native_window_handle(), window->native_instance_handle());
     rhi_init();
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    const int expected_gameplay = 1;  // native game passes built in: Vulkan and DX12 are full renderers
+#else
     const int expected_gameplay = std::strcmp(backend, "gl") == 0 ? 1 : 0;
+#endif
     if (!check(rhi_gameplay_supported() == expected_gameplay, "incorrect gameplay capability")) {
         rhi_shutdown();
         return 1;

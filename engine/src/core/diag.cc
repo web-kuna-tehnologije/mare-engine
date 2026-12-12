@@ -119,11 +119,32 @@ void Logger::add_sink(LogSink *sink) {
     if (nsinks_ < (int)(sizeof sinks_ / sizeof sinks_[0])) sinks_[nsinks_++] = sink;
 }
 
+unsigned long long Logger::total() const {
+    lock_.lock(); const auto value = seq_; lock_.unlock(); return value;
+}
+
+int Logger::level_count(int level) const {
+    if (level < 0 || level >= LOG_LEVELS) return 0;
+    lock_.lock(); const int value = level_counts_[level]; lock_.unlock(); return value;
+}
+
+int Logger::ring_count(const RingSink &ring) const {
+    lock_.lock(); const int value = ring.count(); lock_.unlock(); return value;
+}
+
+bool Logger::ring_copy(const RingSink &ring, int i, log_record_t &out) const {
+    lock_.lock();
+    const log_record_t *record = ring.get(i);
+    if (record) out = *record;
+    lock_.unlock();
+    return record != nullptr;
+}
+
 void Logger::log(int level, const char *module, const char *where, const char *fmt, va_list va) {
     if (level < 0) level = 0;
     if (level >= LOG_LEVELS) level = LOG_LEVELS-1;
     log_record_t r; memset(&r, 0, sizeof r);
-    r.wall = wall_now(); r.run = started_ ? monotonic_now() - run_start_ : 0; r.day = sim_day_; r.level = level;
+    r.wall = wall_now(); r.run = started_ ? monotonic_now() - run_start_ : 0; r.day = sim_day(); r.level = level;
     snprintf(r.module, sizeof r.module, "%s", module ? module : "-");
     const char *slash = where; for (const char *p = where; *p; ++p) if (*p == '/' || *p == '\\') slash = p + 1;   // basename only
     snprintf(r.where, sizeof r.where, "%s", slash);
@@ -313,7 +334,7 @@ void Diagnostics::log(int level, const char *module, const char *where, const ch
 
 void Diagnostics::write_crash_banner(const char *signame) {
     // not async-signal-safe in theory, but the process is dying anyway and this is what we want in the file
-    unsigned long long next = logger_.total() + 1;
+    unsigned long long next = logger_.crash_total_unsafe() + 1;
     if (FILE *f = err_sink_.file()) { fprintf(f, "%08llu CRASH %s after %.3fs at sim day %.2f (see run log for the preceding records)\n", next, signame, initialized_ ? monotonic_now() - run_start_ : 0, logger_.sim_day()); fprintf(f, "==== run crashed ====\n"); fflush(f); }
     if (FILE *f = run_sink_.file()) { fprintf(f, "%08llu CRASH %s\n", next, signame); fflush(f); }
 }
@@ -356,8 +377,16 @@ void diag_log(int level, const char *module, const char *where, const char *fmt,
     va_list va; va_start(va, fmt); diag_logv(level, module, where, fmt, va); va_end(va);
 }
 
-int diag_log_count(void) { return Diagnostics::instance().ring().count(); }
-const log_record_t *diag_log_get(int i) { return Diagnostics::instance().ring().get(i); }
+int diag_log_count(void) {
+    auto &diag = Diagnostics::instance();
+    return diag.logger().ring_count(diag.ring());
+}
+const log_record_t *diag_log_get(int i) {
+    if (i < 0 || i >= LOG_RING) return nullptr;
+    thread_local log_record_t copies[LOG_RING];
+    auto &diag = Diagnostics::instance();
+    return diag.logger().ring_copy(diag.ring(), i, copies[i]) ? &copies[i] : nullptr;
+}
 unsigned long long diag_log_total(void) { return Diagnostics::instance().logger().total(); }
 int diag_level_count(int level) { return Diagnostics::instance().logger().level_count(level); }
 

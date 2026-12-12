@@ -8,22 +8,30 @@
 #include "services.hh"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 
 namespace mare::core {
 namespace {
 
 using pool_clock = std::chrono::steady_clock;
 
+unsigned next_counter_generation(unsigned generation) {
+    const unsigned mask = ~0u >> WorkerPool::IDX_BITS;
+    const unsigned next = (generation + 1u) & mask;
+    return next ? next : 1u;
+}
+
 inline double ms_since(const pool_clock::time_point &t0) {
     return std::chrono::duration<double, std::milli>(pool_clock::now() - t0).count();
 }
 
-// The dense per-thread scratch index. Thread-local storage cannot be a non-static member;
-// one pool exists per process (the singleton), so a single slot per thread is correct.
+// Only pool-owned threads cache slots; external threads use the current overflow slot.
 thread_local int tls_slot = -1;
+thread_local WorkerPool *tls_pool = nullptr;
 
 } // namespace
 
@@ -54,13 +62,16 @@ void WorkerPool::counters_init() {
     counter_nfree_ = 0;
     for (int i = MAX_COUNTERS - 1; i >= 0; --i) {
         counters_[i].pending.store(0, std::memory_order_relaxed);
+        if (counters_[i].in_use.load(std::memory_order_relaxed))
+            counters_[i].gen.store(next_counter_generation(counters_[i].gen.load(std::memory_order_relaxed)), std::memory_order_relaxed);
         counters_[i].in_use.store(false, std::memory_order_relaxed);
-        if (!counters_[i].gen.load(std::memory_order_relaxed)) counters_[i].gen.store(1, std::memory_order_relaxed);
         counter_free_[counter_nfree_++] = i;
     }
 }
 
 void WorkerPool::complete(job_counter_t c) {
+    if (!c) return;
+    std::lock_guard<std::mutex> counter_lock(counter_mutex_);
     CounterSlot *s = slot_of(c);
     if (!s) return;
     if (s->pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -84,12 +95,12 @@ void WorkerPool::release(job_counter_t c) {
     CounterSlot *s = slot_of(c);
     if (!s) return;
     s->in_use.store(false, std::memory_order_release);
-    unsigned g = s->gen.load(std::memory_order_relaxed) + 1;
-    s->gen.store(g ? g : 1, std::memory_order_relaxed);   // generation 0 would make handle 0 reachable
+    s->gen.store(next_counter_generation(s->gen.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     counter_free_[counter_nfree_++] = (int)(s - counters_);
 }
 
 bool WorkerPool::done(job_counter_t c) const {
+    std::lock_guard<std::mutex> lock(counter_mutex_);
     CounterSlot *s = slot_of(c);
     return !s || s->pending.load(std::memory_order_acquire) <= 0;
 }
@@ -136,6 +147,7 @@ bool WorkerPool::help_once(bool on_main) {
 
 void WorkerPool::worker_main(int slot) {
     tls_slot = slot;
+    tls_pool = this;
     for (;;) {
         Job j;
         {
@@ -151,6 +163,7 @@ void WorkerPool::worker_main(int slot) {
 
 void WorkerPool::io_main(int slot) {
     tls_slot = slot;
+    tls_pool = this;
     for (;;) {
         Job j;
         {
@@ -168,7 +181,7 @@ void WorkerPool::io_main(int slot) {
 // lifecycle
 
 int WorkerPool::start(int nworkers) {
-    if (threaded_.load()) stop();
+    if (started_.load()) stop();
 
     if (nworkers < 0) {
         const char *env = getenv("MARE_JOBS");
@@ -187,50 +200,68 @@ int WorkerPool::start(int nworkers) {
     }
     inline_runs_.store(0); wait_us_.store(0);
     main_thread_ = std::this_thread::get_id();
-    tls_slot = 0;                                    // the main thread is always slot 0
+    started_.store(true, std::memory_order_release);
     quit_.store(false);
     nworkers_ = nworkers;
     nio_ = nworkers ? IO_THREADS : 0;
     slots_ = 1 + nworkers_ + nio_ + 1;               // main + pool + io + one shared overflow
-    next_slot_.store(1 + nworkers_ + nio_);          // unknown threads land on the overflow slot
     if (!nworkers) { threaded_.store(false); return 0; }   // synchronous mode
 
     threaded_.store(true);
-    for (int i = 0; i < nworkers_; ++i) workers_[i] = std::thread(&WorkerPool::worker_main, this, 1 + i);
-    for (int i = 0; i < nio_; ++i)      io_[i]      = std::thread(&WorkerPool::io_main, this, 1 + nworkers_ + i);
+    int workers_started = 0, io_started = 0;
+    try {
+        for (; workers_started < nworkers_; ++workers_started) {
+#ifdef MARE_TEST_WORKER_POOL_START_FAILURE
+            worker_pool_test_before_thread_start();
+#endif
+            workers_[workers_started] =
+                std::thread(&WorkerPool::worker_main, this, 1 + workers_started);
+        }
+        for (; io_started < nio_; ++io_started) {
+#ifdef MARE_TEST_WORKER_POOL_START_FAILURE
+            worker_pool_test_before_thread_start();
+#endif
+            io_[io_started] =
+                std::thread(&WorkerPool::io_main, this, 1 + nworkers_ + io_started);
+        }
+    } catch (const std::exception &error) {
+        quit_.store(true, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(pool_mutex_); pool_cv_.notify_all(); }
+        { std::lock_guard<std::mutex> lk(io_mutex_); io_cv_.notify_all(); }
+        for (int i = 0; i < workers_started; ++i) workers_[i].join();
+        for (int i = 0; i < io_started; ++i) io_[i].join();
+        nworkers_ = nio_ = 0;
+        slots_ = 2;
+        threaded_.store(false, std::memory_order_release);
+        std::fprintf(stderr, "jobs: worker-pool startup failed (%s); continuing synchronously\n",
+                     error.what());
+        return 0;
+    }
     return nworkers_;
 }
 
 void WorkerPool::stop() {
-    if (!threaded_.exchange(false)) return;
+    if (!started_.load(std::memory_order_acquire)) return;
+    if (!on_main_thread()) {
+        std::fprintf(stderr, "jobs: shutdown must run on the main thread\n");
+        std::abort();
+    }
+    wait_idle();
     quit_.store(true, std::memory_order_release);
     { std::lock_guard<std::mutex> lk(pool_mutex_); pool_cv_.notify_all(); }
     { std::lock_guard<std::mutex> lk(io_mutex_);   io_cv_.notify_all(); }
     for (int i = 0; i < nworkers_; ++i) if (workers_[i].joinable()) workers_[i].join();
     for (int i = 0; i < nio_; ++i)      if (io_[i].joinable())      io_[i].join();
     nworkers_ = nio_ = 0;
-    // Anything that was queued when the threads went away still has to complete, or a thread
-    // waiting on its counter would hang. Pool and I/O work is run here; queued MAIN jobs are
-    // dropped (by the time the pool shuts down the GL context may be gone) but their counters
-    // are completed all the same.
-    for (;;) { Job j; if (!pop_pool(j)) break; run_job(j); }
-    for (;;) { Job j; { std::lock_guard<std::mutex> lk(io_mutex_); if (!q_io_.pop(j)) break; } run_job(j); }
-    for (;;) {
-        Job j;
-        if (!pop_main(j)) break;
-        complete(j.counter);
-        outstanding_.fetch_sub(1, std::memory_order_acq_rel);
-    }
+    threaded_.store(false, std::memory_order_release);
+    started_.store(false, std::memory_order_release);
     { std::lock_guard<std::mutex> lk(done_mutex_); done_cv_.notify_all(); }
 }
 
 int WorkerPool::slot() {
-    if (tls_slot < 0) {
-        int s = next_slot_.fetch_add(1, std::memory_order_relaxed);
-        if (s >= slots_) s = slots_ - 1;
-        tls_slot = s;
-    }
-    return tls_slot;
+    if (on_main_thread()) return 0;
+    if (tls_pool == this && tls_slot >= 0) return tls_slot;
+    return slots_ - 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -241,11 +272,9 @@ void WorkerPool::wait(job_counter_t c) {
 }
 
 void WorkerPool::wait_impl(job_counter_t c, bool independent) {
-    CounterSlot *s = slot_of(c);
-    if (!s) return;
     const bool main = on_main_thread();
     double idle_ms = 0;
-    while (s->pending.load(std::memory_order_acquire) > 0) {
+    while (!done(c)) {
         if (independent) {
             Job j;
             if (pop_counter(c, j)) {
@@ -268,7 +297,7 @@ void WorkerPool::wait_impl(job_counter_t c, bool independent) {
 }
 
 bool WorkerPool::help() {
-    if (!threaded_.load(std::memory_order_acquire)) return false;
+    if (!started_.load(std::memory_order_acquire)) return false;
     if (help_once(on_main_thread())) return true;
     std::this_thread::sleep_for(std::chrono::microseconds(200));
     return false;
@@ -281,13 +310,17 @@ void WorkerPool::submit(job_lane_t lane, job_fn fn, void *arg, job_counter_t cou
     if (!fn) return;
     outstanding_.fetch_add(1, std::memory_order_relaxed);
     if ((unsigned)lane >= JOB_LANE_COUNT) lane = JOB_LANE_WORKER;
-    CounterSlot *s = slot_of(counter);
-    if (s) s->pending.fetch_add(1, std::memory_order_relaxed);
-    else   counter = JOB_NO_COUNTER;
+    if (counter) {
+        std::lock_guard<std::mutex> lock(counter_mutex_);
+        CounterSlot *s = slot_of(counter);
+        if (s) s->pending.fetch_add(1, std::memory_order_relaxed);
+        else counter = JOB_NO_COUNTER;
+    }
     submitted_[lane].fetch_add(1, std::memory_order_relaxed);
 
     Job j; j.fn = fn; j.arg = arg; j.counter = counter; j.lane = lane;
-    if (!threaded_.load(std::memory_order_acquire)) {      // synchronous mode / before start
+    if (!threaded_.load(std::memory_order_acquire) &&
+        !(lane == JOB_LANE_MAIN && started_.load(std::memory_order_acquire) && !on_main_thread())) {
         inline_runs_.fetch_add(1, std::memory_order_relaxed);
         run_job(j);
         return;
@@ -316,18 +349,18 @@ void WorkerPool::submit(job_lane_t lane, job_fn fn, void *arg, job_counter_t cou
 }
 
 namespace {
-struct pf_state_t { job_range_fn fn; void *arg; std::atomic<int> next; int count, grain; };
+struct pf_state_t { WorkerPool *pool; job_range_fn fn; void *arg; std::atomic<int64_t> next; int count, grain; };
 } // namespace
 
 void WorkerPool::parallel_entry(void *p) {
     pf_state_t *s = (pf_state_t *)p;
-    const int slot = WorkerPool::instance().slot();
+    const int slot = s->pool->slot();
     for (;;) {
-        int begin = s->next.fetch_add(s->grain, std::memory_order_relaxed);
+        int64_t begin = s->next.fetch_add(s->grain, std::memory_order_relaxed);
         if (begin >= s->count) return;
-        int end = begin + s->grain;
+        int64_t end = begin + s->grain;
         if (end > s->count) end = s->count;
-        s->fn(s->arg, begin, end, slot);
+        s->fn(s->arg, static_cast<int>(begin), static_cast<int>(end), slot);
     }
 }
 
@@ -342,18 +375,40 @@ void WorkerPool::parallel_for_independent(job_lane_t lane, job_range_fn fn, void
 void WorkerPool::parallel_for_impl(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain, bool independent) {
     if (!fn || count <= 0) return;
     if (grain < 1) grain = 1;
+    if (lane == JOB_LANE_MAIN && started_.load(std::memory_order_acquire) && !on_main_thread()) {
+        struct MainRange {
+            job_range_fn fn;
+            void *arg;
+            int count, grain;
+            std::atomic<bool> done{false};
+        } range{fn, arg, count, grain};
+        submit(JOB_LANE_MAIN, [](void *p) {
+            auto &r = *static_cast<MainRange *>(p);
+            for (int64_t b = 0; b < r.count; b += r.grain) {
+                const int64_t end = b + r.grain;
+                r.fn(r.arg, static_cast<int>(b), static_cast<int>(end > r.count ? r.count : end), 0);
+            }
+            r.done.store(true, std::memory_order_release);
+        }, &range);
+        while (!range.done.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        return;
+    }
     // Chunk boundaries are a function of (count, grain) only - never of the worker count - so a
     // reduction into per-chunk partials is bit-identical however the chunks got scheduled.
     if (!threaded_.load(std::memory_order_acquire) || lane == JOB_LANE_MAIN) {
         const int s = slot();
-        for (int b = 0; b < count; b += grain) fn(arg, b, (b + grain > count) ? count : b + grain, s);
+        for (int64_t b = 0; b < count; b += grain) {
+            const int64_t end = b + grain;
+            fn(arg, static_cast<int>(b), static_cast<int>(end > count ? count : end), s);
+        }
         return;
     }
     pf_state_t st;
-    st.fn = fn; st.arg = arg; st.count = count; st.grain = grain;
+    st.pool = this; st.fn = fn; st.arg = arg; st.count = count; st.grain = grain;
     st.next.store(0, std::memory_order_relaxed);
 
-    int chunks = (count + grain - 1) / grain;
+    int chunks = 1 + (count - 1) / grain;
     int helpers = chunks - 1;                        // the calling thread takes a share too
     if (helpers > nworkers_) helpers = nworkers_;
     job_counter_t c = helpers > 0 ? make_counter() : JOB_NO_COUNTER;
@@ -364,7 +419,11 @@ void WorkerPool::parallel_for_impl(job_lane_t lane, job_range_fn fn, void *arg, 
 }
 
 int WorkerPool::drain_main(double budget_ms) {
-    if (!threaded_.load(std::memory_order_acquire)) return 0;
+    if (!started_.load(std::memory_order_acquire)) return 0;
+    if (!on_main_thread()) {
+        std::fprintf(stderr, "jobs: main drain must run on the main thread\n");
+        return -1;
+    }
     pool_clock::time_point t0 = pool_clock::now();
     int n = 0;
     for (;;) {

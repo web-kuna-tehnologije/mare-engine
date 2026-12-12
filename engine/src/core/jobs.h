@@ -18,8 +18,8 @@
 // Rules worth knowing before using it:
 //   * Waiting helps. jobs_wait and jobs_parallel_for run queued jobs on the calling thread while
 //     they wait, so a job may wait on jobs it spawned without deadlocking.
-//   * Submitting never allocates. Each lane is a fixed-capacity ring; submitting to a full one
-//     runs the job on the calling thread (back-pressure instead of an untested failure path).
+//   * Submitting never allocates. Full worker/IO lanes run inline; for a full MAIN lane the
+//     owner runs inline while other submitters wait for the owner to drain the queue.
 //   * Job arguments are owned by the caller and must outlive the job.
 //   * parallel_for chunk boundaries depend only on (count, grain), never on the worker count, so
 //     a reduction into per-chunk partials summed in chunk order is bit-identical however the
@@ -50,23 +50,28 @@ typedef void (*job_range_fn)(void *arg, int begin, int end, int slot);   // half
 
 // lifecycle. Call jobs_init from the thread that owns the GL context, before anything submits.
 //   nworkers < 0  auto: (cores - 1), capped, honouring the MARE_JOBS environment variable
-//   nworkers == 0 synchronous: every submit runs inline on the calling thread (debugging,
-//                 headless runs, determinism tests)
-// Returns the number of worker threads actually started (0 = synchronous). Safe to call twice
-// (the second call shuts the first pool down first). Before jobs_init, and after jobs_shutdown,
+//   nworkers == 0 synchronous: submits run inline except MAIN submissions from non-owner
+//                 threads, which wait in the owner-drained MAIN queue
+// Returns the number of worker threads actually started (0 = synchronous). A second call shuts
+// the first pool down under the same shutdown preconditions. Before jobs_init and after jobs_shutdown,
 // the whole API behaves as if synchronous, so no call site needs a "are we initialised" check.
 int  jobs_init(int nworkers);
-void jobs_shutdown(void);                // drains what is queued, joins every thread
+// Owner thread only, outside a job. Stop external producers first and keep all job dependencies,
+// including the graphics context, alive until this returns. Drains all job chains, then joins.
+void jobs_shutdown(void);
 int  jobs_worker_count(void);
 
-// Stable per-thread index in [0, jobs_slot_count()) for scratch and reduction buffers: the main
+// Per-thread index in [0, jobs_slot_count()) for scratch and reduction buffers: the main
 // thread is 0, pool workers and I/O threads have their own, everything else shares the last one.
+// The overflow slot can change on restart and must be synchronized among external threads.
 int  jobs_slot(void);
 int  jobs_slot_count(void);
 
 // submission and joining
 job_counter_t jobs_counter(void);        // allocate a join handle (0 if the pool ran out)
 void jobs_submit(job_lane_t lane, job_fn fn, void *arg, job_counter_t counter);
+// The handle must not be released, waited on by another thread, or submitted to concurrently
+// with jobs_wait. Releasing a pending handle does not wait for or cancel its jobs.
 void jobs_wait(job_counter_t counter);   // run queued jobs until it completes, then release it
 int  jobs_done(job_counter_t counter);   // 1 when nothing is outstanding (does not release)
 void jobs_release(job_counter_t counter);// give the handle back without waiting
@@ -77,7 +82,8 @@ void jobs_release(job_counter_t counter);// give the handle back without waiting
 int  jobs_help(void);
 
 // Split [0, count) into ceil(count/grain) fixed chunks, run them across the lane and the calling
-// thread, and return once all of them are done.
+// thread, and return once all of them are done. MAIN ranges run on the owner;
+// a foreign caller waits for the owner to drain the queue.
 void jobs_parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain);
 
 // Like jobs_parallel_for, but while joining runs only its own helpers. The callback must not
@@ -85,7 +91,8 @@ void jobs_parallel_for(job_lane_t lane, job_range_fn fn, void *arg, int count, i
 void jobs_parallel_for_independent(job_lane_t lane, job_range_fn fn, void *arg, int count, int grain);
 
 // Render thread, once per frame: run queued JOB_LANE_MAIN jobs until the queue is empty or
-// `budget_ms` has elapsed (<= 0 means no limit). Returns how many ran.
+// `budget_ms` has elapsed (<= 0 means no limit). Returns how many ran. Calls from other
+// threads report an error, return -1, and do not drain the queue.
 int  jobs_main_drain(double budget_ms);
 
 // Main thread only, after external producers have stopped. Runs MAIN work and waits for

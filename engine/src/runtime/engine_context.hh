@@ -54,6 +54,8 @@ struct EngineConfig {
 class EngineContext {
 public:
     explicit EngineContext(const EngineConfig &cfg);
+    // Destroy on the creating thread, after external producers stop and before a graphics
+    // context needed by pending jobs is destroyed (or stop jobs explicitly before then).
     ~EngineContext();
     EngineContext(const EngineContext &) = delete;
     EngineContext &operator=(const EngineContext &) = delete;

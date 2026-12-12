@@ -8,6 +8,7 @@
 #include "native_geometry_failure_probe.hh"
 #include "native_geometry_reuse.hh"
 #include "native_gpu_timing.hh"
+#include "native_occlusion_queries.hh"
 #include "native_shader_package.hh"
 #include "texture_pixels.hh"
 
@@ -67,10 +68,20 @@ public:
     int tessellation_supported() override {
         return native_ready_ && native_game_tessellation_test_enabled();
     }
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    // Full game renderer: every game pass has a native pipeline and device recovery covers all owners.
+    int gameplay_supported() override { return native_ready_ ? 1 : 0; }
+#endif
 
     void init() override {
         if (!attempted_) bring_up();
     }
+    bool init_checked() override {
+        init();
+        return native_ready_;
+    }
+    bool device_lost() override { return device_removed_ || (device_ && FAILED(device_removed_reason())); }
+    bool recovery_supported() override { return true; }
     float anisotropy() override { return anisotropy_; }
     float anisotropy_max() override { return device_ ? 16.f : 1.f; }
     void set_anisotropy(float level) override {
@@ -86,8 +97,8 @@ public:
         if (!attempted_) bring_up();
         static char buf[640];
         if (native_ready_)
-            snprintf(buf, sizeof buf, "D3D12 %s, feature level %u.%u, native Win32 swapchain triangle pass (%ux%u); other game RHI operations unsupported",
-                     adapter_, fl_major_, fl_minor_, width_, height_);
+            snprintf(buf, sizeof buf, "D3D12 %s, feature level %u.%u, native Win32 swapchain triangle pass (%ux%u)%s",
+                     adapter_, fl_major_, fl_minor_, width_, height_, native_scope_suffix());
         else
             snprintf(buf, sizeof buf, "D3D12 native pass unavailable (%s); no GL fallback", why_);
         return buf;
@@ -117,6 +128,7 @@ public:
             for (NativeDrawResources &draw : entry.second) free_native_draw(draw);
         cached_native_draws_.clear();
         cached_native_draw_count_ = cached_native_draw_bytes_ = 0;
+        free_draw_rings();
 #endif
         for (IUnknown *object : failed_submission_objects_) object->Release();
         failed_submission_objects_.clear();
@@ -139,6 +151,7 @@ public:
             free_geometry_buffer(entry.second.instances);
         }
         geometries_.clear();
+        geometry_memory_.active_vertex_bytes = geometry_memory_.active_index_bytes = geometry_memory_.active_instance_bytes = 0;
         reusable_geometry_.clear([this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
         for (auto &entry : native_pipelines_) free_native_pipeline(entry.second);
@@ -165,6 +178,11 @@ public:
         if (fence_) { fence_->Release(); fence_ = nullptr; }
         if (timer_readback_) { timer_readback_->Release(); timer_readback_ = nullptr; }
         if (timer_heap_) { timer_heap_->Release(); timer_heap_ = nullptr; }
+        if (occlusion_readback_) { occlusion_readback_->Release(); occlusion_readback_ = nullptr; }
+        if (occlusion_heap_) { occlusion_heap_->Release(); occlusion_heap_ = nullptr; }
+        occlusion_.reset();
+        occlusion_attempted_ = false;
+        color_write_ = true;
         if (queue_) { queue_->Release(); queue_ = nullptr; }
         if (device_) { device_->Release(); device_ = nullptr; }
         if (adapter_obj_) { adapter_obj_->Release(); adapter_obj_ = nullptr; }
@@ -173,6 +191,7 @@ public:
         if (d3d12_lib_) { FreeLibrary(d3d12_lib_); d3d12_lib_ = nullptr; }
         if (dxgi_lib_) { FreeLibrary(dxgi_lib_); dxgi_lib_ = nullptr; }
         attempted_ = false;
+        device_removed_ = false;
         fence_value_ = 0;
         frame_fence_values_[0] = frame_fence_values_[1] = 0;
         present_count_ = 0;
@@ -182,6 +201,10 @@ public:
         timer_tick_ms_ = 0.0;
         timers_available_ = false;
         timer_frame_ready_ = false;
+    }
+    bool shutdown_checked() override {
+        shutdown();
+        return !attempted_ && !device_ && !queue_ && !fence_;
     }
 
     rhi_frame_result_t frame_begin(int w, int h, float r, float g, float b) override {
@@ -198,9 +221,11 @@ public:
             return RHI_FRAME_ERROR;
         }
         if (!native_ready_) {
-            unsupported("native swapchain pass");
+            record_backend_error();
+            LOG_ERROR("rhi", "dx12: frame_begin refused on unavailable device or swapchain: %s", why_);
             return RHI_FRAME_ERROR;
         }
+        trace_memory_budget();
         if (w <= 0 || h <= 0) return RHI_FRAME_SKIPPED;
         RECT rect = {};
         if (!GetClientRect((HWND)native_window_, &rect)) {
@@ -227,6 +252,10 @@ public:
         }
         if (!collect_gpu_timers(index)) return RHI_FRAME_ERROR;
         timer_frame_ready_ = false;
+        collect_occlusion_queries(index);
+        // the other slot's frame may have retired too: its answers need not wait a frame more
+        if (occlusion_.pending(index ^ 1u) && fence_->GetCompletedValue() >= frame_fence_values_[index ^ 1u])
+            collect_occlusion_queries(index ^ 1u);
         const double retire_start = trace_frame ? diag_now() : 0.0;
         collect_retired_targets(index);
         if (trace_frame) metric_set(metric_id("rhi.frame_retire_ms"), (diag_now() - retire_start) * 1000.0);
@@ -236,10 +265,14 @@ public:
             fail_hresult("command allocator/list reset failed", hr);
             return RHI_FRAME_ERROR;
         }
+#ifdef MARE_EXPERIMENTAL_NATIVE_UI
+        bound_draw_heaps_[0] = bound_draw_heaps_[1] = nullptr;   // a reset list has no heaps bound
+#endif
         if (timers_available_) {
             timer_state_.prepare(index);
             timer_frame_ready_ = true;
         }
+        if (occlusion_heap_) occlusion_.prepare(index);
 
         D3D12_RESOURCE_BARRIER barrier = {};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -285,6 +318,19 @@ public:
             record_backend_error();
             return RHI_FRAME_ERROR;
         }
+        if (!native_ready_) {
+            frame_open_ = false;
+            timer_frame_ready_ = false;
+            occlusion_.finish(false);
+            LOG_ERROR("rhi", "dx12: abandoning frame after backend failure; submission suppressed");
+            record_backend_error();
+            return RHI_FRAME_ERROR;
+        }
+        if (timer_frame_ready_ && timer_state_.open()) {
+            LOG_ERROR("rhi", "dx12: frame_end called with an open GPU timing scope");
+            record_backend_error();
+            return RHI_FRAME_ERROR;
+        }
         if (active_target_) end_target();
         frame_open_ = false;
         const unsigned index = frame_index_;
@@ -306,6 +352,19 @@ public:
                     timer_readback_, first_query * sizeof(uint64_t));
             }
         }
+        if (occlusion_heap_ && occlusion_.recording()) {
+            UINT open_query = 0;
+            if (occlusion_.end(&open_query)) {
+                command_list_->EndQuery(occlusion_heap_, D3D12_QUERY_TYPE_BINARY_OCCLUSION, open_query);
+                LOG_ERROR("rhi", "dx12: frame_end called with an open occlusion query");
+                record_backend_error();
+            }
+            const UINT first_query = NativeOcclusionQueries::global(index, 0);
+            if (const UINT count = occlusion_.used(index))
+                command_list_->ResolveQueryData(
+                    occlusion_heap_, D3D12_QUERY_TYPE_BINARY_OCCLUSION, first_query, count,
+                    occlusion_readback_, (UINT64)first_query * sizeof(uint64_t));
+        }
         const HRESULT close_result = command_list_->Close();
         if (FAILED(close_result)) {
             fail_hresult("command list close failed", close_result);
@@ -316,11 +375,13 @@ public:
         // Track the submitted work even when Present fails.
         if (!signal_gpu(injected_failure == FrameFailure::signal)) return RHI_FRAME_ERROR;
         frame_fence_values_[index] = fence_value_;
+        occlusion_.finish(true);
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
         if (probe_backbuffer_) probe_backbuffer_submitted_ = true;
 #endif
         const HRESULT present_result = injected_failure == FrameFailure::present
-            ? E_FAIL : swapchain_->Present(1, 0);
+            ? E_FAIL : rhi_swap_interval() ? swapchain_->Present(1, 0)
+                     : swapchain_->Present(0, (swapchain_flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? DXGI_PRESENT_ALLOW_TEARING : 0);
         if (FAILED(present_result)) {
             fail_hresult("IDXGISwapChain::Present failed", present_result);
             return RHI_FRAME_ERROR;
@@ -336,9 +397,11 @@ public:
     void geometry_free(rhi_geometry_t *g) override;
     void geometry_update(rhi_geometry_t *g, const void *verts, int nverts) override;
     void geometry_instances(rhi_geometry_t *g, const void *data, int n) override;
+    int geometry_instances_checked(rhi_geometry_t *g, const void *data, int n) override;
     rhi_texture_t texture_make(int, int, rhi_format_t, rhi_filter_t, rhi_wrap_t, const void *) override;
     void texture_update(rhi_texture_t *, const void *) override;
     void texture_update_rect(rhi_texture_t *, int, int, int, int, const void *) override;
+    int texture_update_rect_checked(rhi_texture_t *, int, int, int, int, const void *) override;
     void texture_destroy(rhi_texture_t *) override;
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
     rhi_pipeline_t pipeline_make(const rhi_pipeline_desc_t *) override;
@@ -369,6 +432,8 @@ public:
     int target_snapshot_depth(const rhi_target_t *, rhi_texture_t *) override;
     void target_free(rhi_target_t *) override;
     void backbuffer(int, int) override;
+    int read_pixels(int, int, int, int, unsigned char *) override;
+    int read_pixels_supported() override { return native_ready_ ? 1 : 0; }
     void read_depth(const rhi_target_t *, float *) override;
     int target_read_rgba8(const rhi_target_t *, unsigned char *, size_t) override;
     int geometry_shader_supported() override {
@@ -388,7 +453,14 @@ public:
 #endif
     rhi_mem_t memory() override;
     int gpu_timers_supported() override { return native_ready_ && timers_available_; }
-    int gpu_scope(const char *name) override { return timer_state_.scope(name); }
+    int gpu_scope(const char *name) override {
+        const int scope = timer_state_.scope(name);
+        if (scope < 0) {
+            LOG_ERROR("rhi", "dx12: invalid GPU scope name or scope capacity exceeded");
+            record_backend_error();
+        }
+        return scope;
+    }
     const char *gpu_scope_name(int scope) override { return timer_state_.name(scope); }
     int gpu_scope_count() override { return timer_state_.count(); }
     float gpu_ms(int scope) override { return timer_state_.ms(scope); }
@@ -411,6 +483,47 @@ public:
         command_list_->EndQuery(timer_heap_, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)query);
     }
     void gpu_collect() override {}
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+    // Occlusion queries (rhi.h): BINARY_OCCLUSION queries in a per-frame-slot range of one
+    // heap, resolved into a readback buffer at frame end and read once the slot's fence
+    // retired. Results never block (NativeOcclusionQueries).
+    int occlusion_supported() override;
+    unsigned query_make() override {
+        if (!occlusion_supported()) return 0;
+        const unsigned query = occlusion_.make();
+        if (!query) {
+            LOG_ERROR("rhi", "dx12: occlusion query handle capacity exceeded");
+            record_backend_error();
+        }
+        return query;
+    }
+    void query_begin(unsigned query) override {
+        if (!query) return;
+        UINT index = 0;
+        switch (occlusion_.begin(query, &index)) {
+        case NativeOcclusionQueries::Begin::recorded:
+            command_list_->BeginQuery(occlusion_heap_, D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
+            break;
+        case NativeOcclusionQueries::Begin::conservative: break;
+        case NativeOcclusionQueries::Begin::invalid_handle:
+            LOG_ERROR("rhi", "dx12: occlusion query begin with an unknown query");
+            record_backend_error();
+            break;
+        case NativeOcclusionQueries::Begin::nested:
+            LOG_ERROR("rhi", "dx12: nested occlusion query begin");
+            record_backend_error();
+            break;
+        }
+    }
+    void query_end() override {
+        UINT index = 0;
+        if (occlusion_.end(&index) && occlusion_heap_ && frame_open_)
+            command_list_->EndQuery(occlusion_heap_, D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
+    }
+    int query_result(unsigned query, int *passed) override { return occlusion_.result(query, passed); }
+    void query_destroy(unsigned query) override { occlusion_.destroy(query); }
+    void color_write(int on) override { color_write_ = on != 0; }
+#endif
     void frame_stats_reset() override { geometry_stats_ = {}; }
     rhi_stats_t frame_stats() override { return geometry_stats_; }
     unsigned long long native_present_count() const { return present_count_; }
@@ -484,9 +597,9 @@ public:
         const bool backbuffer_submitted = probe_backbuffer_submitted_;
 #endif
         inject_shutdown_signal_failure_ = true;
-        shutdown();
+        const bool shutdown_completed = rhi_shutdown_checked() != 0;
         inject_shutdown_signal_failure_ = false;
-        if (device_ != device || !attempted_ || native_ready_ ||
+        if (shutdown_completed || device_ != device || !attempted_ || native_ready_ ||
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
             probe_backbuffer_ != backbuffer_probe || probe_backbuffer_submitted_ != backbuffer_submitted ||
 #endif
@@ -494,6 +607,9 @@ public:
             before.textures != geometry_memory_.textures ||
             before.nbuffers != geometry_memory_.nbuffers ||
             before.buffers != geometry_memory_.buffers ||
+            before.active_vertex_bytes != geometry_memory_.active_vertex_bytes ||
+            before.active_index_bytes != geometry_memory_.active_index_bytes ||
+            before.active_instance_bytes != geometry_memory_.active_instance_bytes ||
             before.targets != geometry_memory_.targets) {
             LOG_ERROR("rhi", "dx12: shutdown failure did not retain device resources");
             return 0;
@@ -511,18 +627,39 @@ public:
         }
         inject_shutdown_signal_failure_ = true;
         inject_device_removed_ = true;
-        shutdown();
+        const bool shutdown_completed = rhi_shutdown_checked() != 0;
         inject_device_removed_ = false;
         inject_shutdown_signal_failure_ = false;
-        if (device_ || queue_ || fence_ || attempted_ || native_ready_ ||
+        if (!shutdown_completed || device_ || queue_ || fence_ || attempted_ || native_ready_ ||
             !textures_.empty() || !offscreen_targets_.empty() || !geometries_.empty() ||
             !failed_submission_objects_.empty() || geometry_memory_.ntextures ||
             geometry_memory_.textures || geometry_memory_.nbuffers ||
-            geometry_memory_.buffers || geometry_memory_.targets) {
+            geometry_memory_.buffers || geometry_memory_.targets ||
+            geometry_memory_.active_vertex_bytes || geometry_memory_.active_index_bytes ||
+            geometry_memory_.active_instance_bytes) {
             LOG_ERROR("rhi", "dx12: simulated device removal shutdown did not release all resources");
             return 0;
         }
         return 1;
+    }
+    int removed_resource_release_probe() {
+        if (!native_ready_ || frame_open_) return -1;
+        const unsigned char pixels[4] = {23, 42, 63, 84};
+        rhi_texture_t texture = texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, pixels);
+        rhi_target_t target = target_make(2, 2, RHI_FMT_RGBA8, 0);
+        const rhi_attr_t attrs[] = {{"position", 0, 2, 0, 0}};
+        const rhi_layout_t layout = {attrs, 1, {2 * sizeof(float), 0}};
+        const float vertices[] = {0, 0, 1, 0, 0, 1};
+        rhi_geometry_t geometry = geometry_make(&layout, vertices, 3, nullptr, 0);
+        if (!texture.id || !target.fbo || !geometry.vao || !wait_gpu()) return 0;
+        inject_release_signal_failure_ = true;
+        inject_device_removed_ = true;
+        texture_destroy(&texture);
+        target_free(&target);
+        geometry_free(&geometry);
+        inject_device_removed_ = false;
+        inject_release_signal_failure_ = false;
+        return !texture.id && !target.fbo && !geometry.vao && !native_ready_ ? 1 : 0;
     }
     int transfer_wait_failure_probe(const rhi_texture_t *handle) {
         auto it = handle ? textures_.find(handle->id) : textures_.end();
@@ -566,19 +703,19 @@ public:
         const ErrorCheckpoint errors = error_checkpoint();
         inject_transfer_signal_failure_ = mode != 2;
         inject_mip_signal_failure_ = mode == 2;
-        texture_update_rect(updated, 0, 0, mode == 2 ? 2 : 1, mode == 2 ? 2 : 1, values);
+        const int first_update = texture_update_rect_checked(updated, 0, 0, mode == 2 ? 2 : 1, mode == 2 ? 2 : 1, values);
         inject_transfer_signal_failure_ = false;
         inject_mip_signal_failure_ = false;
         const ErrorCheckpoint first = error_checkpoint();
-        if (native_ready_ || updated->id != id || textures_.count(id) != 1 ||
+        if (first_update || native_ready_ || updated->id != id || textures_.count(id) != 1 ||
             failed_submission_objects_.size() != before + (mode == 2 ? 5 : 4) ||
             first.backend != errors.backend + 1 || first.unsupported != errors.unsupported) {
             LOG_ERROR("rhi", "dx12: failed texture update did not retain submitted resources");
             return 0;
         }
-        texture_update_rect(updated, 0, 0, mode == 2 ? 2 : 1, mode == 2 ? 2 : 1, values);
+        const int second_update = texture_update_rect_checked(updated, 0, 0, mode == 2 ? 2 : 1, mode == 2 ? 2 : 1, values);
         const ErrorCheckpoint second = error_checkpoint();
-        return updated->id == id && textures_.count(id) == 1 &&
+        return !second_update && updated->id == id && textures_.count(id) == 1 &&
                second.backend == first.backend + 1 && second.unsupported == first.unsupported;
     }
     int depth_read_failure_probe() {
@@ -626,6 +763,13 @@ public:
     int geometry_allocation_failure_probe();
     int dynamic_geometry_reuse_probe(bool free_in_frame);
     int texture_device_removed_probe();
+    int texture_retention_failure_probe();
+    int arm_texture_frame_retention_failure(int stage) {
+        if ((!frame_open_ && stage != 6) || !native_ready_ || stage < 1 || stage > 7 ||
+            inject_texture_frame_retention_failure_) return 0;
+        inject_texture_frame_retention_failure_ = stage;
+        return 1;
+    }
     int target_creation_failure_probe(int mode, bool lost, bool in_frame);
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int test_arm_geometry_allocation_failure(int countdown) {
@@ -669,7 +813,9 @@ public:
 
 private:
     bool attempted_ = false, native_ready_ = false;
+    bool device_removed_ = false;
     bool inject_shutdown_signal_failure_ = false;
+    bool inject_release_signal_failure_ = false;
     bool inject_transfer_signal_failure_ = false;
     bool inject_mip_signal_failure_ = false;
     bool inject_device_removed_ = false;
@@ -687,6 +833,11 @@ private:
     unsigned long long present_count_ = 0;
     char why_[192] = "native HWND/HINSTANCE not supplied";
     char adapter_[160] = "";
+    bool memory_trace_ = false;
+    double memory_trace_next_ = 0.0;
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+    int test_memory_trace_failure_ = 0;
+#endif
     unsigned fl_major_ = 0, fl_minor_ = 0, width_ = 0, height_ = 0;
     float anisotropy_ = 1.f;
     unsigned rtv_stride_ = 0;
@@ -697,8 +848,34 @@ private:
     ID3D12Resource *timer_readback_ = nullptr;
     double timer_tick_ms_ = 0.0;
     bool timers_available_ = false, timer_frame_ready_ = false;
+    NativeOcclusionQueries occlusion_;
+    ID3D12QueryHeap *occlusion_heap_ = nullptr;
+    ID3D12Resource *occlusion_readback_ = nullptr;
+    bool occlusion_attempted_ = false;
+    bool color_write_ = true;   // rhi_color_write: keyed into the native pipeline variants
+    void collect_occlusion_queries(unsigned slot) {
+        if (!occlusion_.pending(slot)) return;
+        const UINT first = NativeOcclusionQueries::global(slot, 0), count = occlusion_.used(slot);
+        const D3D12_RANGE read_range = {(SIZE_T)first * sizeof(uint64_t), (SIZE_T)(first + count) * sizeof(uint64_t)};
+        void *mapped = nullptr;
+        const bool readable = occlusion_.submitted(slot) && occlusion_readback_ &&
+                              SUCCEEDED(occlusion_readback_->Map(0, &read_range, &mapped)) && mapped;
+        const uint64_t *samples = readable ? static_cast<const uint64_t *>(mapped) : nullptr;
+        if (occlusion_.submitted(slot) && !readable)
+            LOG_WARN("rhi", "dx12: occlusion query readback map failed; treating answers as visible");
+        occlusion_.complete(slot, false, [samples](unsigned index, uint64_t *value) {
+            if (!samples) return false;
+            *value = samples[index];
+            return true;
+        });
+        if (readable) {
+            const D3D12_RANGE written = {0, 0};
+            occlusion_readback_->Unmap(0, &written);
+        }
+    }
     HMODULE d3d12_lib_ = nullptr, dxgi_lib_ = nullptr;
     IDXGIFactory6 *factory_ = nullptr;
+    UINT swapchain_flags_ = 0;   // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING when supported (swap interval 0)
     IDXGIAdapter1 *adapter_obj_ = nullptr;
     ID3D12Device *device_ = nullptr;
     ID3D12CommandQueue *queue_ = nullptr;
@@ -731,6 +908,7 @@ private:
         bool framebuffer_origin = false;
         bool depth_test = false, depth_write = false;
         rhi_blend_t blend = RHI_BLEND_NONE;
+        bool color_write = true;
         ID3D12PipelineState *pipeline = nullptr;
     };
     struct NativePipeline {
@@ -765,6 +943,42 @@ private:
         if (draw.sampler) draw.sampler->Release();
         free_geometry_buffer(draw.uniforms);
         draw = {};
+    }
+    // Per-frame draw rings (PROPOSALS.md point 6): native draws suballocate their uniforms from
+    // one mapped upload buffer and their SRV tables from one shader-visible heap per frame in
+    // flight, and share sampler tables from one persistent heap, so a draw no longer binds its
+    // own descriptor heaps (SetDescriptorHeaps per draw) or writes its samplers again. A draw
+    // that does not fit falls back to the per-draw resources above. MARE_DX12_DRAW_RING=0 off.
+    static constexpr size_t draw_ring_uniform_bytes_ = 16u * 1024u * 1024u;
+    static constexpr UINT draw_ring_srv_capacity_ = 65536;
+    static constexpr UINT draw_ring_sampler_capacity_ = 2048;   // D3D12 shader-visible sampler limit
+    GeometryBuffer draw_ring_uniforms_[2];
+    size_t draw_ring_uniform_used_[2] = {};
+    ID3D12DescriptorHeap *draw_ring_srv_[2] = {};
+    UINT draw_ring_srv_used_[2] = {};
+    ID3D12DescriptorHeap *draw_ring_samplers_ = nullptr;
+    UINT draw_ring_sampler_used_ = 0;
+    std::unordered_map<std::string, UINT> draw_ring_sampler_tables_;
+    ID3D12DescriptorHeap *bound_draw_heaps_[2] = {};
+    int draw_ring_state_ = -1;                  // -1 not read, 0 off, 1 on, 2 failed (fallback only)
+    bool draw_ring_ready(unsigned index);
+    void free_draw_rings() {
+        for (unsigned i = 0; i < 2; ++i) {
+            free_geometry_buffer(draw_ring_uniforms_[i]);
+            if (draw_ring_srv_[i]) { draw_ring_srv_[i]->Release(); draw_ring_srv_[i] = nullptr; }
+            draw_ring_uniform_used_[i] = 0; draw_ring_srv_used_[i] = 0;
+        }
+        if (draw_ring_samplers_) { draw_ring_samplers_->Release(); draw_ring_samplers_ = nullptr; }
+        draw_ring_sampler_used_ = 0;
+        draw_ring_sampler_tables_.clear();
+        bound_draw_heaps_[0] = bound_draw_heaps_[1] = nullptr;
+        if (draw_ring_state_ == 1 || draw_ring_state_ == 2) draw_ring_state_ = -1;
+    }
+    void bind_draw_heaps(ID3D12DescriptorHeap *srv, ID3D12DescriptorHeap *sampler) {
+        if (bound_draw_heaps_[0] == srv && bound_draw_heaps_[1] == sampler) return;
+        ID3D12DescriptorHeap *heaps[] = {srv, sampler};
+        command_list_->SetDescriptorHeaps(2, heaps);
+        bound_draw_heaps_[0] = srv; bound_draw_heaps_[1] = sampler;
     }
     unsigned next_native_pipeline_ = 1, bound_native_pipeline_ = 0;
     unsigned bound_native_textures_[32] = {};
@@ -809,15 +1023,24 @@ private:
     rhi_mem_t geometry_memory_ = {};
     NativeGeometryReuse<GeometryBuffer> reusable_geometry_;
     unsigned long long geometry_buffer_allocations_ = 0;
+    // 1 when geometry buffers use D3D12_HEAP_TYPE_GPU_UPLOAD (CPU-writable VRAM with resizable
+    // BAR), 0 for the UPLOAD heap in system memory; -1 until checked. MARE_DX12_GEOMETRY_VRAM=0
+    // keeps system memory.
+    int geometry_gpu_upload_ = -1;
+    bool geometry_gpu_upload_supported();
     int inject_geometry_allocation_countdown_ = 0;
+    bool inject_geometry_retirement_failure_ = false;
+    bool inject_geometry_registry_failure_ = false;
     int inject_target_heap_stage_ = 0;
     HRESULT inject_target_heap_result_ = S_OK;
+    bool inject_texture_retention_failure_ = false;
+    int inject_texture_frame_retention_failure_ = 0;
 #ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
     int inject_texture_allocation_failure_ = 0;
 #endif
     rhi_stats_t geometry_stats_ = {};
 
-    bool make_geometry_buffer(GeometryBuffer &out, size_t bytes, const void *data);
+    bool make_geometry_buffer(GeometryBuffer &out, size_t bytes, const void *data, bool prefer_vram = false);
     void free_geometry_buffer(GeometryBuffer &buffer);
     bool make_dynamic_geometry_buffer(GeometryBuffer &, unsigned, size_t, const void *);
     void recycle_geometry_buffer(GeometryBuffer &);
@@ -853,6 +1076,7 @@ private:
     void fail(const char *message) {
         snprintf(why_, sizeof why_, "%s", message);
         native_ready_ = false;
+        occlusion_.finish(false);
         record_backend_error();
         LOG_ERROR("rhi", "dx12 native pass: %s", why_);
     }
@@ -865,6 +1089,7 @@ private:
     void note_device_removed(const char *operation, HRESULT result) {
         const HRESULT reason = device_removed_reason();
         if (SUCCEEDED(reason)) return;
+        device_removed_ = true;
         native_ready_ = false;
         snprintf(why_, sizeof why_, "%s (HRESULT 0x%08lx, device removed reason 0x%08lx)",
                  operation, static_cast<unsigned long>(result), static_cast<unsigned long>(reason));
@@ -873,6 +1098,7 @@ private:
     void fail_hresult(const char *message, HRESULT result) {
         char detail[192];
         const HRESULT reason = device_removed_reason();
+        if (FAILED(reason)) device_removed_ = true;
         if (FAILED(reason))
             snprintf(detail, sizeof detail, "%s (HRESULT 0x%08lx, device removed reason 0x%08lx)",
                      message, static_cast<unsigned long>(result), static_cast<unsigned long>(reason));
@@ -884,6 +1110,7 @@ private:
 
     void fail_device_removed() {
         const HRESULT reason = device_removed_reason();
+        device_removed_ = true;
         char message[128];
         snprintf(message, sizeof message, "device removed during GPU fence wait (reason 0x%08lx)",
                  static_cast<unsigned long>(reason));
@@ -948,6 +1175,15 @@ private:
         return wait_fence(fence_value_);
     }
 
+    bool wait_for_release() {
+        if (wait_gpu(inject_release_signal_failure_)) return true;
+        if (device_ && FAILED(device_removed_reason())) {
+            LOG_ERROR("rhi", "dx12: device removed; releasing resource");
+            return true;
+        }
+        return false;
+    }
+
     bool signal_gpu(bool inject_failure = false) {
         ++fence_value_;
         const HRESULT result = inject_failure ? E_FAIL : queue_->Signal(fence_, fence_value_);
@@ -978,7 +1214,7 @@ private:
         for (unsigned i = 0; i < 2; ++i) {
             if (targets_[i]) { targets_[i]->Release(); targets_[i] = nullptr; }
         }
-        HRESULT hr = swapchain_->ResizeBuffers(2, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        HRESULT hr = swapchain_->ResizeBuffers(2, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, swapchain_flags_);
         if (FAILED(hr)) {
             fail_hresult("swapchain ResizeBuffers failed", hr);
             return false;
@@ -1060,8 +1296,59 @@ private:
 #endif
     }
 
+    void trace_memory_budget() {
+        if (!memory_trace_) return;
+        const double now = diag_now();
+        if (now < memory_trace_next_) return;
+        memory_trace_next_ = now + 1.0;
+        IDXGIAdapter3 *adapter = nullptr;
+        HRESULT hr;
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+        if (test_memory_trace_failure_ == 1) hr = E_FAIL;
+        else
+#endif
+            hr = adapter_obj_->QueryInterface(IID_PPV_ARGS(&adapter));
+        if (FAILED(hr) || !adapter) {
+            LOG_WARN("rhi", "dx12: process memory trace unavailable: IDXGIAdapter3 query failed (0x%08lx)",
+                     static_cast<unsigned long>(hr));
+            memory_trace_ = false;
+            return;
+        }
+        DXGI_QUERY_VIDEO_MEMORY_INFO local = {}, nonlocal = {};
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+        if (test_memory_trace_failure_ == 2) hr = E_FAIL;
+        else
+#endif
+        hr = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+        if (SUCCEEDED(hr)) {
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+            if (test_memory_trace_failure_ == 3) hr = E_FAIL;
+            else
+#endif
+                hr = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal);
+        }
+        adapter->Release();
+        if (FAILED(hr)) {
+            LOG_WARN("rhi", "dx12: process memory trace stopped: QueryVideoMemoryInfo failed (0x%08lx)",
+                     static_cast<unsigned long>(hr));
+            memory_trace_ = false;
+            return;
+        }
+        LOG_INFO("rhi", "dx12 process memory node=0 nodes=%u local_usage=%llu local_budget=%llu nonlocal_usage=%llu nonlocal_budget=%llu",
+                 device_->GetNodeCount(), static_cast<unsigned long long>(local.CurrentUsage),
+                 static_cast<unsigned long long>(local.Budget), static_cast<unsigned long long>(nonlocal.CurrentUsage),
+                 static_cast<unsigned long long>(nonlocal.Budget));
+    }
+
     void bring_up() {
         attempted_ = true;
+        const char *trace = std::getenv("MARE_DX12_MEMORY_TRACE");
+        memory_trace_ = trace && std::strcmp(trace, "1") == 0;
+        memory_trace_next_ = 0.0;
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+        const char *test_failure = std::getenv("MARE_TEST_DX12_MEMORY_TRACE_FAILURE");
+        test_memory_trace_failure_ = test_failure ? std::atoi(test_failure) : 0;
+#endif
         if (!native_window_ || !native_instance_) {
             snprintf(why_, sizeof why_, "rhi_set_native_window must receive HWND and HINSTANCE before rhi_init");
             LOG_ERROR("rhi", "dx12: %s", why_);
@@ -1102,10 +1389,18 @@ private:
         }
         static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1,
             D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+        const char *test_adapter = std::getenv("MARE_TEST_DX12_ADAPTER");
+        if (test_adapter && !*test_adapter) test_adapter = nullptr;
+#endif
+        // MARE_GPU=integrated orders adapters by minimum power (the integrated GPU first).
+        const char *gpu_option = std::getenv("MARE_GPU");
+        const DXGI_GPU_PREFERENCE gpu_preference = gpu_option && !std::strcmp(gpu_option, "integrated")
+            ? DXGI_GPU_PREFERENCE_MINIMUM_POWER : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
         for (UINT index = 0; ; ++index) {
             IDXGIAdapter1 *candidate = nullptr;
             HRESULT enumerated = factory_->EnumAdapterByGpuPreference(
-                index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&candidate));
+                index, gpu_preference, IID_PPV_ARGS(&candidate));
             if (enumerated == DXGI_ERROR_NOT_FOUND) break;
             if (FAILED(enumerated) || !candidate) {
                 snprintf(why_, sizeof why_, "DXGI adapter enumeration failed");
@@ -1120,6 +1415,21 @@ private:
                 candidate->Release();
                 continue;
             }
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+            if (test_adapter) {
+                char candidate_name[sizeof adapter_] = {};
+                if (!WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1,
+                                         candidate_name, (int)sizeof candidate_name, nullptr, nullptr)) {
+                    LOG_WARN("rhi", "dx12: cannot convert adapter %u name to UTF-8", index);
+                    candidate->Release();
+                    continue;
+                }
+                if (std::strcmp(candidate_name, test_adapter)) {
+                    candidate->Release();
+                    continue;
+                }
+            }
+#endif
             if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
                 for (D3D_FEATURE_LEVEL level : levels) {
                     if (SUCCEEDED(create_device(candidate, level, IID_PPV_ARGS(&device_))) && device_) {
@@ -1137,6 +1447,13 @@ private:
             candidate->Release();
         }
         if (!device_) {
+#ifdef MARE_TEST_NATIVE_GAME_INTEGRATION
+            if (test_adapter) {
+                snprintf(why_, sizeof why_, "requested test adapter unavailable or does not support D3D12");
+                LOG_ERROR("rhi", "dx12: %s: %s", why_, test_adapter);
+                return;
+            }
+#endif
             snprintf(why_, sizeof why_, "no hardware adapter supports D3D12");
             LOG_ERROR("rhi", "dx12: %s", why_);
             return;
@@ -1173,6 +1490,15 @@ private:
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         sd.BufferCount = 2;
         sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        // Tearing lets Present(0) return without waiting for a free buffer at vertical blank, so
+        // the game's own frame cap paces DX12 as it paces Vulkan (MAILBOX/IMMEDIATE) and GL.
+        {
+            BOOL tearing = FALSE;
+            swapchain_flags_ = SUCCEEDED(factory_->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                                       &tearing, sizeof tearing)) && tearing
+                ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+            sd.Flags = swapchain_flags_;
+        }
         IDXGISwapChain1 *swap1 = nullptr;
         HRESULT hr = factory_->CreateSwapChainForHwnd(queue_, (HWND)native_window_, &sd, nullptr, nullptr, &swap1);
         if (FAILED(hr) || !swap1 || FAILED(swap1->QueryInterface(IID_PPV_ARGS(&swapchain_)))) {
@@ -1238,8 +1564,8 @@ private:
 
         native_ready_ = true;
         snprintf(why_, sizeof why_, "ready");
-        LOG_INFO("rhi", "dx12: native swapchain triangle pass ready on %s (%ux%u); other game RHI calls are unsupported",
-                 adapter_, width_, height_);
+        LOG_INFO("rhi", "dx12: native swapchain triangle pass ready on %s (%ux%u)%s",
+                 adapter_, width_, height_, native_scope_suffix());
     }
 };
 
@@ -1285,7 +1611,26 @@ int Dx12Device::debug_errors() {
     return failures;
 }
 
-bool Dx12Device::make_geometry_buffer(GeometryBuffer &out, size_t bytes, const void *data) {
+bool Dx12Device::geometry_gpu_upload_supported() {
+    if (geometry_gpu_upload_ >= 0) return geometry_gpu_upload_ == 1;
+    geometry_gpu_upload_ = 0;
+    const char *setting = std::getenv("MARE_DX12_GEOMETRY_VRAM");
+    if (setting && !std::strcmp(setting, "0")) {
+        LOG_INFO("rhi", "dx12: geometry buffers in the upload heap (MARE_DX12_GEOMETRY_VRAM=0)");
+        return false;
+    }
+#ifdef NTDDI_WIN11_GE
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 options = {};
+    if (device_ && SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options, sizeof options)) &&
+        options.GPUUploadHeapSupported)
+        geometry_gpu_upload_ = 1;
+#endif
+    LOG_INFO("rhi", "dx12: geometry buffers in %s", geometry_gpu_upload_ ? "the GPU upload heap (VRAM)" :
+             "the upload heap (GPU upload heap unsupported)");
+    return geometry_gpu_upload_ == 1;
+}
+
+bool Dx12Device::make_geometry_buffer(GeometryBuffer &out, size_t bytes, const void *data, bool prefer_vram) {
     if (inject_geometry_allocation_countdown_ > 0 && --inject_geometry_allocation_countdown_ == 0) {
         LOG_ERROR("rhi", "dx12: injected geometry buffer allocation failure");
         return false;
@@ -1306,9 +1651,30 @@ bool Dx12Device::make_geometry_buffer(GeometryBuffer &out, size_t bytes, const v
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    HRESULT result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                      IID_PPV_ARGS(&out.resource));
+    HRESULT result = E_FAIL;
+#ifdef NTDDI_WIN11_GE
+    // CPU-written, GPU-read every frame: VRAM through resizable BAR when the runtime offers it,
+    // so vertex fetch (three shadow cascades of it) does not cross PCIe. Falls back on failure.
+    // Static vertex and index data only: per-frame instances and per-draw uniforms are
+    // short-lived, and creating and retiring them in the GPU upload heap cost more CPU per
+    // frame than the GPU saved.
+    if (prefer_vram && geometry_gpu_upload_supported()) {
+        D3D12_HEAP_PROPERTIES vram = heap;
+        vram.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+        // Buffers in COMMON are implicitly promoted for vertex and index reads.
+        result = device_->CreateCommittedResource(&vram, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  IID_PPV_ARGS(&out.resource));
+        if (FAILED(result) || !out.resource)
+            LOG_WARN("rhi", "dx12: GPU upload geometry allocation failed (HRESULT 0x%08lx); using upload heap",
+                     static_cast<unsigned long>(result));
+        if (FAILED(result) && out.resource) { out.resource->Release(); out.resource = nullptr; }
+    }
+#endif
+    if (FAILED(result) || !out.resource)
+        result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                  IID_PPV_ARGS(&out.resource));
     if (FAILED(result) || !out.resource) {
         const HRESULT failure = FAILED(result) ? result : E_FAIL;
         note_device_removed("geometry buffer creation failed", failure);
@@ -1335,16 +1701,23 @@ bool Dx12Device::make_geometry_buffer(GeometryBuffer &out, size_t bytes, const v
 
 bool Dx12Device::make_dynamic_geometry_buffer(GeometryBuffer &out, unsigned owner,
                                               size_t bytes, const void *data) {
-    if (!inject_geometry_allocation_countdown_ && reusable_geometry_.take(owner, bytes, out)) {
+    // Sizes round up to steps of 2^k and 1.5 * 2^k, so a buffer whose contents vary a little
+    // from frame to frame is reused from the cache instead of created again (PROPOSALS.md 6).
+    const size_t alloc = mare::engine::rhi::native_dynamic_bytes(bytes);
+    if (!inject_geometry_allocation_countdown_ && reusable_geometry_.take(owner, alloc, out)) {
         if (data) memcpy(out.mapped, data, bytes);
         return true;
     }
-    return make_geometry_buffer(out, bytes, data);
+    if (!make_geometry_buffer(out, alloc, nullptr)) return false;
+    if (data) memcpy(out.mapped, data, bytes);
+    return true;
 }
 
 void Dx12Device::recycle_geometry_buffer(GeometryBuffer &buffer) {
     auto owner = geometries_.find(buffer.recycle_owner);
-    if (owner != geometries_.end() && reusable_geometry_.put(buffer.recycle_owner, buffer)) {
+    if (owner != geometries_.end() &&
+        reusable_geometry_.put_evicting(buffer.recycle_owner, buffer,
+                                        [this](GeometryBuffer &evicted) { free_geometry_buffer(evicted); })) {
         buffer = {};
     } else free_geometry_buffer(buffer);
 }
@@ -1726,6 +2099,9 @@ void Dx12Device::record_mip_draws(ID3D12GraphicsCommandList *list, Texture &text
         list->SetGraphicsRootSignature(mip_root_);
         ID3D12DescriptorHeap *heaps[] = {srv_heap};
         list->SetDescriptorHeaps(1, heaps);
+#ifdef MARE_EXPERIMENTAL_NATIVE_UI
+        if (list == command_list_) bound_draw_heaps_[0] = bound_draw_heaps_[1] = nullptr;
+#endif
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const D3D12_RESOURCE_STATES shader_state =
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -2330,6 +2706,7 @@ void Dx12Device::backbuffer(int w, int h) {
 
 rhi_mem_t Dx12Device::memory() {
     rhi_mem_t result = geometry_memory_;
+    result.geometry_breakdown_supported = 1;
     result.cached_geometry_bytes = reusable_geometry_.bytes();
     result.cached_geometry_count = static_cast<int>(reusable_geometry_.count());
     for (const auto &frame : retired_geometry_) {
@@ -2352,6 +2729,19 @@ rhi_mem_t Dx12Device::memory() {
 }
 
 void Dx12Device::collect_retired_targets(unsigned index) {
+    // MARE_DX12_RETIRE_TRACE: what the per-frame retirement spends its time on, once a second
+    static const bool retire_trace = std::getenv("MARE_DX12_RETIRE_TRACE") != nullptr;
+    static double rt_next = 0.0, rt_ms[6] = {};
+    static size_t rt_n[6] = {};
+    double rt_t = retire_trace ? diag_now() : 0.0;
+    auto rt_mark = [&](int k, size_t n) {
+        if (!retire_trace) return;
+        const double now = diag_now();
+        rt_ms[k] += (now - rt_t) * 1000.0; rt_n[k] += n; rt_t = now;
+    };
+    rt_mark(0, 0);
+    const size_t n_targets = retired_targets_[index].size(), n_textures = retired_textures_[index].size(),
+                 n_geometry = retired_geometry_[index].size(), n_uploads = retired_uploads_[index].size();
     for (RetiredTarget &retired : retired_targets_[index]) {
         if (retired.target.rtv) retired.target.rtv->Release();
         if (retired.target.dsv) retired.target.dsv->Release();
@@ -2360,12 +2750,16 @@ void Dx12Device::collect_retired_targets(unsigned index) {
         free_texture(retired.depth);
     }
     retired_targets_[index].clear();
+    rt_mark(0, n_targets);
     for (Texture &texture : retired_textures_[index]) free_texture(texture);
     retired_textures_[index].clear();
+    rt_mark(1, n_textures);
     for (GeometryBuffer &buffer : retired_geometry_[index]) recycle_geometry_buffer(buffer);
     retired_geometry_[index].clear();
+    rt_mark(2, n_geometry);
     for (ID3D12Resource *upload : retired_uploads_[index]) upload->Release();
     retired_uploads_[index].clear();
+    rt_mark(3, n_uploads);
     for (ID3D12DescriptorHeap *heap : retired_descriptors_[index]) heap->Release();
     retired_descriptors_[index].clear();
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
@@ -2381,9 +2775,17 @@ void Dx12Device::collect_retired_targets(unsigned index) {
         }
     }
     retired_native_draws_[index].clear();
+    if (index < 2) { draw_ring_uniform_used_[index] = 0; draw_ring_srv_used_[index] = 0; }
     for (NativePipeline &pipeline : retired_native_pipelines_[index]) free_native_pipeline(pipeline);
     retired_native_pipelines_[index].clear();
 #endif
+    rt_mark(4, 0);
+    if (retire_trace && diag_now() >= rt_next) {
+        LOG_INFO("rhi", "dx12 retire 1s: targets %.2f ms/%zu textures %.2f ms/%zu geometry %.2f ms/%zu uploads %.2f ms/%zu draws+other %.2f ms",
+                 rt_ms[0], rt_n[0], rt_ms[1], rt_n[1], rt_ms[2], rt_n[2], rt_ms[3], rt_n[3], rt_ms[4]);
+        for (int k = 0; k < 6; ++k) { rt_ms[k] = 0.0; rt_n[k] = 0; }
+        rt_next = diag_now() + 1.0;
+    }
 }
 
 void Dx12Device::target_free(rhi_target_t *handle) {
@@ -2395,6 +2797,12 @@ void Dx12Device::target_free(rhi_target_t *handle) {
         return;
     }
     if (frame_open_) {
+        const bool inject_failure = std::exchange(inject_texture_frame_retention_failure_, 0) == 5;
+        if (!texture_reserve_additional(retired_targets_[frame_index_], 1, inject_failure)) {
+            LOG_ERROR("rhi", "dx12: cannot reserve in-frame target destruction retention");
+            record_backend_error();
+            return;
+        }
         if (active_target_ == handle->fbo) backbuffer((int)width_, (int)height_);
         RetiredTarget retired = {};
         retired.target = it->second;
@@ -2409,7 +2817,7 @@ void Dx12Device::target_free(rhi_target_t *handle) {
         *handle = {};
         return;
     }
-    if (!wait_gpu()) {
+    if (!wait_for_release()) {
         LOG_ERROR("rhi", "dx12: cannot destroy render target after a device failure");
         return;
     }
@@ -2516,6 +2924,12 @@ rhi_texture_t Dx12Device::make_texture(int w, int h, rhi_format_t format, rhi_fi
         }
         texture_bytes += level_bytes;
     }
+    const bool inject_creation_retention_failure = inject_texture_frame_retention_failure_ == 7;
+    if (inject_creation_retention_failure) inject_texture_frame_retention_failure_ = 0;
+    if (frame_open_ && !texture_reserve_additional(retired_textures_[frame_index_], 1, inject_creation_retention_failure)) {
+        LOG_ERROR("rhi", "dx12: cannot reserve failed in-frame texture creation retention");
+        return {};
+    }
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -2574,16 +2988,33 @@ rhi_texture_t Dx12Device::make_texture(int w, int h, rhi_format_t format, rhi_fi
         return {};
     }
 #endif
-    texture.bytes = texture_bytes;
     texture.target = target;
     texture.framebuffer_origin = target;
-    if (target) geometry_memory_.targets += texture.bytes;
+    const unsigned id = next_texture_;
+    try {
+        if (inject_texture_frame_retention_failure_ == 6) {
+            inject_texture_frame_retention_failure_ = 0;
+            throw std::bad_alloc();
+        }
+        if (!textures_.emplace(id, texture).second) {
+            LOG_ERROR("rhi", "dx12: duplicate texture handle");
+            if (frame_open_) retired_textures_[frame_index_].push_back(texture);
+            else free_texture(texture);
+            return {};
+        }
+    } catch (const std::bad_alloc &) {
+        LOG_ERROR("rhi", "dx12: cannot register texture");
+        if (frame_open_) retired_textures_[frame_index_].push_back(texture);
+        else free_texture(texture);
+        return {};
+    }
+    ++next_texture_;
+    textures_.at(id).bytes = texture_bytes;
+    if (target) geometry_memory_.targets += texture_bytes;
     else {
-        geometry_memory_.textures += texture.bytes;
+        geometry_memory_.textures += texture_bytes;
         ++geometry_memory_.ntextures;
     }
-    unsigned id = next_texture_++;
-    textures_.emplace(id, texture);
     return {id, w, h, format};
 }
 
@@ -2600,6 +3031,11 @@ bool Dx12Device::upload_depth_rect_in_frame(Texture &texture, int x, int y, int 
             record_backend_error();
             return false;
         }
+    }
+    const bool inject_failure = std::exchange(inject_texture_frame_retention_failure_, 0) == 3;
+    if (!texture_reserve_additional(retired_uploads_[frame_index_], 2, inject_failure)) {
+        LOG_ERROR("rhi", "dx12: cannot reserve in-frame depth patch retention");
+        return false;
     }
     D3D12_RESOURCE_DESC desc = texture.resource->GetDesc();
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -2653,7 +3089,6 @@ bool Dx12Device::upload_depth_rect_in_frame(Texture &texture, int x, int y, int 
         depth_upload_row((unsigned char *)mapped + (size_t)row * footprint.Footprint.RowPitch,
                          (const unsigned char *)data + (size_t)row * w * 4, (size_t)w);
     upload->Unmap(0, nullptr);
-    retired_uploads_[frame_index_].reserve(retired_uploads_[frame_index_].size() + 2);
     retired_uploads_[frame_index_].push_back(intermediate);
     retired_uploads_[frame_index_].push_back(upload);
     const D3D12_RESOURCE_STATES shader_state =
@@ -2713,6 +3148,14 @@ bool Dx12Device::upload_texture_in_frame(Texture &texture, int x, int y, int w, 
             record_backend_error();
             return false;
         }
+    }
+    const int inject_failure = inject_texture_frame_retention_failure_;
+    if (inject_failure == 1 || inject_failure == 2) inject_texture_frame_retention_failure_ = 0;
+    if (!texture_reserve_additional(retired_uploads_[frame_index_], 1, inject_failure == 1) ||
+        (texture.mip_levels > 1 &&
+         !texture_reserve_additional(retired_descriptors_[frame_index_], 2, inject_failure == 2))) {
+        LOG_ERROR("rhi", "dx12: cannot reserve in-frame texture upload retention");
+        return false;
     }
     D3D12_RESOURCE_DESC image = texture.resource->GetDesc();
     image.Width = (UINT64)w;
@@ -2798,6 +3241,11 @@ bool Dx12Device::transfer_texture(Texture &texture, int x, int y, int w, int h,
         LOG_ERROR("rhi", "dx12: texture transfer during an open frame or unavailable device");
         return false;
     }
+    const bool inject_retention_failure = std::exchange(inject_texture_retention_failure_, false);
+    if (!texture_reserve_additional(failed_submission_objects_, 4, inject_retention_failure)) {
+        LOG_ERROR("rhi", "dx12: cannot reserve texture transfer retention");
+        return false;
+    }
     if (!wait_gpu()) return false;
     D3D12_RESOURCE_DESC image = texture.resource->GetDesc();
     image.Width = (UINT64)w;
@@ -2870,7 +3318,6 @@ bool Dx12Device::transfer_texture(Texture &texture, int x, int y, int w, int h,
         list->ResourceBarrier(1, &barrier);
         if (FAILED(list->Close())) break;
         ID3D12CommandList *lists[] = {list};
-        failed_submission_objects_.reserve(failed_submission_objects_.size() + 4);
         queue_->ExecuteCommandLists(1, lists);
         if (!wait_gpu(inject_transfer_signal_failure_)) {
             texture.resource->AddRef();
@@ -2907,24 +3354,67 @@ bool Dx12Device::transfer_texture(Texture &texture, int x, int y, int w, int h,
 }
 
 void Dx12Device::texture_update_rect(rhi_texture_t *handle, int x, int y, int w, int h, const void *data) {
+    texture_update_rect_checked(handle, x, y, w, h, data);
+}
+
+int Dx12Device::texture_retention_failure_probe() {
+    if (!native_ready_ || frame_open_) return -1;
+    const rhi_mem_t baseline = geometry_memory_;
+    const unsigned char initial[] = {7, 11, 13, 17}, replacement[] = {19, 23, 29, 31};
+    unsigned char actual[4] = {};
+    const ErrorCheckpoint before = error_checkpoint();
+    inject_texture_retention_failure_ = true;
+    rhi_texture_t failed = texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, initial);
+    rhi_texture_t texture = texture_make(1, 1, RHI_FMT_RGBA8, RHI_FILTER_NEAREST, RHI_WRAP_CLAMP, initial);
+    if (!texture.id || failed.id) {
+        texture_destroy(&texture);
+        texture_destroy(&failed);
+        return 0;
+    }
+    inject_texture_retention_failure_ = true;
+    const int rejected = texture_update_rect_checked(&texture, 0, 0, 1, 1, replacement);
+    const ErrorCheckpoint errors = error_checkpoint();
+    const bool unchanged = texture_readback(&texture, actual, sizeof actual) &&
+                           !std::memcmp(actual, initial, sizeof actual);
+    const bool retried = texture_update_rect_checked(&texture, 0, 0, 1, 1, replacement) &&
+                         texture_readback(&texture, actual, sizeof actual) &&
+                         !std::memcmp(actual, replacement, sizeof actual);
+    texture_destroy(&texture);
+    return !rejected && unchanged && retried && !texture.id &&
+           errors.backend == before.backend + 2 && errors.unsupported == before.unsupported &&
+           geometry_memory_.ntextures == baseline.ntextures && geometry_memory_.textures == baseline.textures;
+}
+
+int Dx12Device::texture_update_rect_checked(rhi_texture_t *handle, int x, int y, int w, int h, const void *data) {
     auto it = handle ? textures_.find(handle->id) : textures_.end();
     if (it == textures_.end() || !data || x < 0 || y < 0 || w <= 0 || h <= 0 ||
         x > it->second.width || y > it->second.height ||
         w > it->second.width - x || h > it->second.height - y) {
         LOG_ERROR("rhi", "dx12: invalid texture update");
         record_backend_error();
-        return;
+        return 0;
     }
     std::vector<unsigned char> reversed;
-    data = texture_upload_origin(it->second.framebuffer_origin, it->second.height, y,
-                                 w, h, it->second.input_pixel_bytes, data, reversed);
+    if (!texture_upload_origin(it->second.framebuffer_origin, it->second.height, y,
+                               w, h, it->second.input_pixel_bytes, data, reversed)) {
+        LOG_ERROR("rhi", "dx12: cannot allocate texture origin conversion buffer");
+        record_backend_error();
+        return 0;
+    }
     const ErrorCheckpoint before = error_checkpoint();
     bool ok = false;
     if (it->second.depth && (x != 0 || y != 0 || w != it->second.width || h != it->second.height)) {
         if (frame_open_) {
             ok = upload_depth_rect_in_frame(it->second, x, y, w, h, data);
         } else {
-            std::vector<unsigned char> pixels((size_t)it->second.width * it->second.height * 4);
+            std::vector<unsigned char> pixels;
+            size_t bytes = 0;
+            if (!texture_buffer_bytes(it->second.width, it->second.height, 4, bytes) ||
+                !texture_resize_buffer(pixels, bytes)) {
+                LOG_ERROR("rhi", "dx12: cannot allocate depth update buffer");
+                record_backend_error();
+                return 0;
+            }
             ok = transfer_texture(it->second, 0, 0, it->second.width, it->second.height, nullptr, pixels.data());
             if (ok) {
                 for (int row = 0; row < h; ++row)
@@ -2940,6 +3430,7 @@ void Dx12Device::texture_update_rect(rhi_texture_t *handle, int x, int y, int w,
         if (ok && it->second.mip_levels > 1) ok = generate_mips(it->second);
     }
     if (!ok) record_unreported_failure(before);
+    return ok ? 1 : 0;
 }
 
 void Dx12Device::texture_update(rhi_texture_t *handle, const void *data) {
@@ -2966,18 +3457,163 @@ void Dx12Device::texture_destroy(rhi_texture_t *handle) {
         return;
     }
     if (frame_open_) {
+        const bool inject_failure = std::exchange(inject_texture_frame_retention_failure_, 0) == 4;
+        if (!texture_reserve_additional(retired_textures_[frame_index_], 1, inject_failure)) {
+            LOG_ERROR("rhi", "dx12: cannot reserve in-frame texture destruction retention");
+            record_backend_error();
+            return;
+        }
         retired_textures_[frame_index_].push_back(it->second);
         textures_.erase(it);
         *handle = {};
         return;
     }
-    if (!wait_gpu()) {
+    if (!wait_for_release()) {
         LOG_ERROR("rhi", "dx12: cannot destroy texture after a failed device wait");
         return;
     }
     free_texture(it->second);
     textures_.erase(it);
     *handle = {};
+}
+
+// rhi_read_pixels: copy the bound colour resource (backbuffer or RGBA8 target) into a readback
+// buffer, execute the frame's list so far and wait for it, then reopen the list and restore
+// the render targets, viewport and scissor. Resources are stored top-down (the viewport flips
+// y), so rows are reversed into GL's bottom-up order.
+int Dx12Device::read_pixels(int x, int y, int w, int h, unsigned char *output) {
+    if (!native_ready_ || device_removed_ || !frame_open_ || !output ||
+        x < 0 || y < 0 || w <= 0 || h <= 0 || frame_index_ >= 2) {
+        LOG_ERROR("rhi", "dx12: pixel readback requires an available device, an open frame and a valid rectangle");
+        record_backend_error();
+        return 0;
+    }
+    ID3D12Resource *source = nullptr;
+    if (active_target_) {
+        const OffscreenTarget &target = offscreen_targets_.at(active_target_);
+        auto color = target.handle.color.id ? textures_.find(target.handle.color.id) : textures_.end();
+        if (color == textures_.end() || color->second.depth) {
+            LOG_ERROR("rhi", "dx12: pixel readback needs an RGBA8 colour target bound");
+            record_backend_error();
+            return 0;
+        }
+        source = color->second.resource;
+    } else source = targets_[frame_index_];
+    if (!source) {
+        LOG_ERROR("rhi", "dx12: pixel readback source is missing");
+        record_backend_error();
+        return 0;
+    }
+    const D3D12_RESOURCE_DESC image = source->GetDesc();
+    if ((image.Format != DXGI_FORMAT_R8G8B8A8_UNORM && image.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+        image.SampleDesc.Count != 1 || image.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        LOG_ERROR("rhi", "dx12: unsupported pixel readback source format");
+        record_backend_error();
+        return 0;
+    }
+    if ((uint64_t)x + (uint64_t)w > image.Width || (uint64_t)y + (uint64_t)h > image.Height) {
+        LOG_ERROR("rhi", "dx12: pixel readback rectangle %d,%d %dx%d outside the %llux%u image",
+                  x, y, w, h, (unsigned long long)image.Width, (unsigned)image.Height);
+        record_backend_error();
+        return 0;
+    }
+    D3D12_RESOURCE_DESC region = image;
+    region.Width = (UINT64)w;
+    region.Height = (UINT)h;
+    region.MipLevels = 1;
+    region.DepthOrArraySize = 1;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    UINT rows = 0;
+    UINT64 row_bytes = 0, total = 0;
+    device_->GetCopyableFootprints(&region, 0, 1, 0, &footprint, &rows, &row_bytes, &total);
+    if (!total || total > std::numeric_limits<size_t>::max() || rows != (UINT)h || row_bytes != (UINT64)w * 4) {
+        LOG_ERROR("rhi", "dx12: invalid pixel readback footprint");
+        record_backend_error();
+        return 0;
+    }
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC buffer = {};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = total;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource *readback = nullptr;
+    HRESULT result = device_->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback));
+    if (FAILED(result) || !readback) {
+        if (readback) readback->Release();
+        if (FAILED(device_removed_reason())) fail_hresult("pixel readback buffer creation failed", result);
+        else {
+            LOG_ERROR("rhi", "dx12: cannot create pixel readback buffer (HRESULT 0x%08lx)",
+                      static_cast<unsigned long>(result));
+            record_backend_error();
+        }
+        return 0;
+    }
+    // Nothing has been recorded yet: every failure above leaves the frame usable.
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = source;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    command_list_->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
+    src.pResource = source;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.pResource = readback;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = footprint;
+    const UINT top = (UINT)image.Height - (UINT)y - (UINT)h;
+    const D3D12_BOX box = {(UINT)x, top, 0, (UINT)x + (UINT)w, top + (UINT)h, 1};
+    command_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    command_list_->ResourceBarrier(1, &barrier);
+    // From here a failure abandons the frame: frame_end sees !native_ready_ and suppresses
+    // the submission, and the device recovery path takes over.
+    result = command_list_->Close();
+    if (FAILED(result)) {
+        readback->Release();   // never submitted
+        fail_hresult("pixel readback command list close failed", result);
+        return 0;
+    }
+    ID3D12CommandList *lists[] = { command_list_ };
+    queue_->ExecuteCommandLists(1, lists);
+    if (!signal_gpu() || !wait_fence(fence_value_)) {
+        retired_uploads_[frame_index_].push_back(readback);   // the GPU may still write it
+        return 0;
+    }
+    void *mapped = nullptr;
+    const D3D12_RANGE read_range = {0, (SIZE_T)total};
+    result = readback->Map(0, &read_range, &mapped);
+    if (FAILED(result) || !mapped) {
+        readback->Release();
+        fail_hresult("pixel readback map failed", FAILED(result) ? result : E_POINTER);
+        return 0;
+    }
+    const auto *pixels = static_cast<const unsigned char *>(mapped) + footprint.Offset;
+    for (int row = 0; row < h; ++row)
+        std::memcpy(output + (size_t)row * w * 4,
+                    pixels + (size_t)(h - 1 - row) * footprint.Footprint.RowPitch, (size_t)w * 4);
+    const D3D12_RANGE no_write = {0, 0};
+    readback->Unmap(0, &no_write);
+    readback->Release();
+    // The GPU has finished the list, so its allocator may be reused for the rest of the frame.
+    result = command_list_->Reset(allocators_[frame_index_], pipeline_);
+    if (FAILED(result)) {
+        fail_hresult("pixel readback could not reopen the frame command list", result);
+        return 0;
+    }
+#ifdef MARE_EXPERIMENTAL_NATIVE_UI
+    bound_draw_heaps_[0] = bound_draw_heaps_[1] = nullptr;   // a reset list has no heaps bound
+#endif
+    restore_after_mips();   // render targets, viewport, scissor, root signature and pipeline
+    return 1;
 }
 
 int Dx12Device::texture_readback(const rhi_texture_t *handle, unsigned char *output, size_t bytes) {
@@ -3177,14 +3813,17 @@ int Dx12Device::texture_mip_readback(const rhi_texture_t *handle, unsigned level
 
 int Dx12Device::geometry_allocation_failure_probe() {
     if (!native_ready_ || frame_open_) return -1;
-    return mare::engine::rhi::geometry_allocation_failure_probe(*this, inject_geometry_allocation_countdown_);
+    return mare::engine::rhi::geometry_allocation_failure_probe(*this, inject_geometry_allocation_countdown_,
+                                                                inject_geometry_retirement_failure_,
+                                                                inject_geometry_registry_failure_);
 }
 
 int Dx12Device::dynamic_geometry_reuse_probe(bool free_in_frame) {
     if (!native_ready_ || frame_open_) return -1;
     const auto reused = reusable_geometry_.reuses();
     const int result = mare::engine::rhi::dynamic_geometry_reuse_probe(
-        *this, geometry_buffer_allocations_, inject_geometry_allocation_countdown_, free_in_frame,
+        *this, geometry_buffer_allocations_, inject_geometry_allocation_countdown_,
+        inject_geometry_retirement_failure_, free_in_frame,
         [this](const rhi_geometry_t &g) {
             const auto &geometry = geometries_.at(g.vao);
             return std::make_pair(geometry.vertices.mapped, geometry.instances.mapped);
@@ -3242,6 +3881,14 @@ int Dx12Device::target_creation_failure_probe(int mode, bool lost, bool in_frame
         before.nbuffers == after.nbuffers && check_errors("expected target creation failure") == 1;
     if (lost) {
         passed = passed && !native_ready_ && std::strstr(why_, "device removed reason");
+        if (in_frame) {
+            const unsigned long long presents = present_count_;
+            const UINT64 fence = fence_value_;
+            const rhi_frame_result_t end_result = frame_end();
+            passed = passed && end_result == RHI_FRAME_ERROR && !frame_open_ &&
+                present_count_ == presents && fence_value_ == fence &&
+                check_errors("expected abandoned frame") == 1;
+        }
     } else {
         passed = passed && native_ready_;
         rhi_target_t retry = mode == 3 ? target_depth_make(8, 8) :
@@ -3300,8 +3947,8 @@ rhi_geometry_t Dx12Device::geometry_make(const rhi_layout_t *layout, const void 
     const size_t vertex_bytes = (size_t)nverts * layout->stride[0];
     const size_t index_bytes = (size_t)nindices * sizeof(unsigned);
     const size_t instance_bytes = (size_t)geometry.instance_capacity * layout->stride[1];
-    if (!make_geometry_buffer(geometry.vertices, vertex_bytes, verts) ||
-        (index_bytes && !make_geometry_buffer(geometry.indices, index_bytes, indices)) ||
+    if (!make_geometry_buffer(geometry.vertices, vertex_bytes, verts, true) ||
+        (index_bytes && !make_geometry_buffer(geometry.indices, index_bytes, indices, true)) ||
         (instance_bytes && !make_geometry_buffer(geometry.instances, instance_bytes, nullptr))) {
         free_geometry_buffer(geometry.vertices);
         free_geometry_buffer(geometry.indices);
@@ -3309,8 +3956,25 @@ rhi_geometry_t Dx12Device::geometry_make(const rhi_layout_t *layout, const void 
         record_backend_error();
         return {};
     }
-    unsigned id = next_geometry_++;
-    geometries_.emplace(id, geometry);
+    const unsigned id = next_geometry_;
+    try {
+        if (inject_geometry_registry_failure_) {
+            inject_geometry_registry_failure_ = false;
+            throw std::bad_alloc();
+        }
+        geometries_.emplace(id, geometry);
+    } catch (const std::bad_alloc &) {
+        LOG_ERROR("rhi", "dx12: cannot register geometry; releasing unpublished buffers");
+        free_geometry_buffer(geometry.vertices);
+        free_geometry_buffer(geometry.indices);
+        free_geometry_buffer(geometry.instances);
+        record_backend_error();
+        return {};
+    }
+    ++next_geometry_;
+    geometry_memory_.active_vertex_bytes += geometry.vertices.bytes;
+    geometry_memory_.active_index_bytes += geometry.indices.bytes;
+    geometry_memory_.active_instance_bytes += geometry.instances.bytes;
     rhi_geometry_t result = {};
     result.vao = result.vbo = id;
     result.ebo = index_bytes ? id : 0;
@@ -3332,15 +3996,31 @@ void Dx12Device::geometry_free(rhi_geometry_t *g) {
         return;
     }
     if (frame_open_) {
+        size_t count = 0;
+        for (GeometryBuffer *buffer : {&it->second.vertices, &it->second.indices, &it->second.instances})
+            count += buffer->resource != nullptr;
+        const bool inject = inject_geometry_retirement_failure_;
+        inject_geometry_retirement_failure_ = false;
+        if (!texture_reserve_additional(retired_geometry_[frame_index_], count, inject)) {
+            LOG_ERROR("rhi", "dx12: cannot reserve geometry retirement; retaining geometry for retry");
+            record_backend_error();
+            return;
+        }
         reusable_geometry_.erase(g->vao, [this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
+        geometry_memory_.active_vertex_bytes -= it->second.vertices.bytes;
+        geometry_memory_.active_index_bytes -= it->second.indices.bytes;
+        geometry_memory_.active_instance_bytes -= it->second.instances.bytes;
         for (GeometryBuffer *buffer : {&it->second.vertices, &it->second.indices, &it->second.instances})
             if (buffer->resource) retired_geometry_[frame_index_].push_back(*buffer);
         geometries_.erase(it);
         *g = {};
         return;
     }
-    if (!wait_gpu()) return;
+    if (!wait_for_release()) return;
     reusable_geometry_.erase(g->vao, [this](GeometryBuffer &buffer) { free_geometry_buffer(buffer); });
+    geometry_memory_.active_vertex_bytes -= it->second.vertices.bytes;
+    geometry_memory_.active_index_bytes -= it->second.indices.bytes;
+    geometry_memory_.active_instance_bytes -= it->second.instances.bytes;
     free_geometry_buffer(it->second.vertices);
     free_geometry_buffer(it->second.indices);
     free_geometry_buffer(it->second.instances);
@@ -3360,11 +4040,22 @@ void Dx12Device::geometry_update(rhi_geometry_t *g, const void *verts, int nvert
     size_t bytes = (size_t)nverts * it->second.vertex_stride;
     GeometryBuffer &buffer = it->second.vertices;
     if (frame_open_ || bytes > buffer.bytes) {
+        if (frame_open_) {
+            const bool inject = inject_geometry_retirement_failure_;
+            inject_geometry_retirement_failure_ = false;
+            if (!texture_reserve_additional(retired_geometry_[frame_index_], 1, inject)) {
+                LOG_ERROR("rhi", "dx12: cannot reserve vertex retirement; retaining geometry for retry");
+                record_backend_error();
+                return;
+            }
+        }
         GeometryBuffer replacement;
         if (!make_dynamic_geometry_buffer(replacement, g->vao, bytes, verts)) {
             record_backend_error();
             return;
         }
+        geometry_memory_.active_vertex_bytes -= buffer.bytes;
+        geometry_memory_.active_vertex_bytes += replacement.bytes;
         if (frame_open_) {
             buffer.recycle_owner = g->vao;
             retired_geometry_[frame_index_].push_back(buffer);
@@ -3377,37 +4068,54 @@ void Dx12Device::geometry_update(rhi_geometry_t *g, const void *verts, int nvert
 }
 
 void Dx12Device::geometry_instances(rhi_geometry_t *g, const void *data, int n) {
-    if (n == 0) return;
+    (void)geometry_instances_checked(g, data, n);
+}
+
+int Dx12Device::geometry_instances_checked(rhi_geometry_t *g, const void *data, int n) {
+    if (n == 0) return 1;
     auto it = g ? geometries_.find(g->vao) : geometries_.end();
     if (!native_ready_ || it == geometries_.end() || !data || n < 0 || it->second.instance_stride <= 0 ||
         (size_t)n > std::numeric_limits<size_t>::max() / (size_t)it->second.instance_stride) {
         LOG_ERROR("rhi", "dx12: invalid geometry instance update");
         record_backend_error();
-        return;
+        return 0;
     }
-    if (!frame_open_ && !wait_gpu()) return;
+    if (!frame_open_ && !wait_gpu()) return 0;
     Geometry &geometry = it->second;
     size_t bytes = (size_t)n * geometry.instance_stride;
     if (frame_open_ || n > geometry.instance_capacity) {
+        if (frame_open_) {
+            const bool inject = inject_geometry_retirement_failure_;
+            inject_geometry_retirement_failure_ = false;
+            if (!texture_reserve_additional(retired_geometry_[frame_index_], 1, inject)) {
+                LOG_ERROR("rhi", "dx12: cannot reserve instance retirement; retaining geometry for retry");
+                record_backend_error();
+                return 0;
+            }
+        }
         int capacity = n > geometry.instance_capacity ? n : geometry.instance_capacity;
         GeometryBuffer replacement;
         if (!make_dynamic_geometry_buffer(replacement, g->vao,
                                           (size_t)capacity * geometry.instance_stride, nullptr)) {
             record_backend_error();
-            return;
+            return 0;
         }
         memcpy(replacement.mapped, data, bytes);
+        geometry_memory_.active_instance_bytes -= geometry.instances.bytes;
+        geometry_memory_.active_instance_bytes += replacement.bytes;
         if (frame_open_) {
             geometry.instances.recycle_owner = g->vao;
             retired_geometry_[frame_index_].push_back(geometry.instances);
         }
         else free_geometry_buffer(geometry.instances);
         geometry.instances = replacement;
+        capacity = (int)std::min<size_t>(replacement.bytes / (size_t)geometry.instance_stride, (size_t)INT_MAX);
         geometry.instance_capacity = capacity;
         g->inst_capacity = capacity;
     } else memcpy(geometry.instances.mapped, data, bytes);
     geometry.instance_count = n;
     geometry_stats_.upload_bytes += bytes;
+    return 1;
 }
 
 #ifdef MARE_EXPERIMENTAL_NATIVE_UI
@@ -3553,7 +4261,7 @@ void Dx12Device::pipeline_destroy(rhi_pipeline_t *handle) {
     if (frame_open_) {
         retired_native_pipelines_[frame_index_].push_back(std::move(it->second));
     } else {
-        if (!wait_gpu()) return;
+        if (!wait_for_release()) return;
         free_native_pipeline(it->second);
     }
     if (bound_native_pipeline_ == handle->id) bound_native_pipeline_ = 0;
@@ -3638,12 +4346,52 @@ void Dx12Device::texture_bind(int slot, const rhi_texture_t *handle) {
     bound_native_textures_[slot] = handle->id;
 }
 
+#ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
+int Dx12Device::occlusion_supported() {
+    if (!native_ready_) return 0;
+    if (occlusion_attempted_) return occlusion_heap_ && occlusion_readback_;
+    occlusion_attempted_ = true;
+    if (!native_occlusion_env_enabled()) {
+        LOG_INFO("rhi", "dx12: native occlusion queries disabled (MARE_NATIVE_OCCLUSION=0)");
+        return 0;
+    }
+    D3D12_QUERY_HEAP_DESC query = {};
+    query.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    query.Count = NativeOcclusionQueries::queries_per_frame * NativeOcclusionQueries::frame_slots;
+    HRESULT result = device_->CreateQueryHeap(&query, IID_PPV_ARGS(&occlusion_heap_));
+    if (SUCCEEDED(result) && occlusion_heap_) {
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC buffer = {};
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer.Width = query.Count * sizeof(uint64_t);
+        buffer.Height = 1;
+        buffer.DepthOrArraySize = 1;
+        buffer.MipLevels = 1;
+        buffer.SampleDesc.Count = 1;
+        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&occlusion_readback_));
+    }
+    if (FAILED(result) || !occlusion_heap_ || !occlusion_readback_) {
+        if (occlusion_readback_) { occlusion_readback_->Release(); occlusion_readback_ = nullptr; }
+        if (occlusion_heap_) { occlusion_heap_->Release(); occlusion_heap_ = nullptr; }
+        note_device_removed("occlusion query heap creation", FAILED(result) ? result : E_FAIL);
+        LOG_WARN("rhi", "dx12: occlusion query heap unavailable (HRESULT 0x%08lx); buildings stay unculled",
+                 static_cast<unsigned long>(FAILED(result) ? result : E_FAIL));
+        return 0;
+    }
+    LOG_INFO("rhi", "dx12: native occlusion queries available (%u per frame)", NativeOcclusionQueries::queries_per_frame);
+    return 1;
+}
+#endif
+
 ID3D12PipelineState *Dx12Device::native_pipeline_variant(NativePipeline &pipeline, DXGI_FORMAT color,
                                                          DXGI_FORMAT depth, bool framebuffer_origin) {
     for (const NativePipelineVariant &variant : pipeline.variants)
         if (variant.color == color && variant.depth == depth && variant.framebuffer_origin == framebuffer_origin &&
             variant.depth_test == pipeline.depth_test && variant.depth_write == pipeline.depth_write &&
-            variant.blend == pipeline.blend)
+            variant.blend == pipeline.blend && variant.color_write == color_write_)
             return variant.pipeline;
     if (color != DXGI_FORMAT_UNKNOWN && pipeline.blend != RHI_BLEND_NONE) {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
@@ -3705,7 +4453,7 @@ ID3D12PipelineState *Dx12Device::native_pipeline_variant(NativePipeline &pipelin
         blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     }
     blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    blend.RenderTargetWriteMask = color_write_ ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
     desc.SampleMask = UINT_MAX;
     desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -3731,9 +4479,42 @@ ID3D12PipelineState *Dx12Device::native_pipeline_variant(NativePipeline &pipelin
         return nullptr;
     }
     pipeline.variants.push_back({color, depth, framebuffer_origin, pipeline.depth_test,
-                                 pipeline.depth_write, pipeline.blend, created});
+                                 pipeline.depth_write, pipeline.blend, color_write_, created});
     return created;
 }
+
+#ifdef MARE_EXPERIMENTAL_NATIVE_UI
+bool Dx12Device::draw_ring_ready(unsigned index) {
+    if (draw_ring_state_ < 0) {
+        const char *setting = std::getenv("MARE_DX12_DRAW_RING");
+        draw_ring_state_ = setting && !std::strcmp(setting, "0") ? 0 : 1;
+        if (draw_ring_state_ == 1) {
+            bool ok = true;
+            D3D12_DESCRIPTOR_HEAP_DESC heap = {};
+            heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            for (unsigned i = 0; i < 2 && ok; ++i) {
+                ok = make_geometry_buffer(draw_ring_uniforms_[i], draw_ring_uniform_bytes_, nullptr) &&
+                     draw_ring_uniforms_[i].mapped;
+                heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                heap.NumDescriptors = draw_ring_srv_capacity_;
+                ok = ok && SUCCEEDED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&draw_ring_srv_[i])));
+            }
+            heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+            heap.NumDescriptors = draw_ring_sampler_capacity_;
+            ok = ok && SUCCEEDED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&draw_ring_samplers_)));
+            if (!ok) {
+                LOG_WARN("rhi", "dx12: per-frame draw rings unavailable; native draws use per-draw resources");
+                free_draw_rings();
+                draw_ring_state_ = 2;
+            } else {
+                LOG_INFO("rhi", "dx12: per-frame draw rings (%zu MiB uniforms, %u SRV, %u sampler descriptors per frame)",
+                         draw_ring_uniform_bytes_ >> 20, draw_ring_srv_capacity_, draw_ring_sampler_capacity_);
+            }
+        }
+    }
+    return draw_ring_state_ == 1 && index < 2;
+}
+#endif
 
 void Dx12Device::draw(rhi_geometry_t *handle, int ninstances) {
 #ifdef MARE_EXPERIMENTAL_NATIVE_GAME_PASSES
@@ -3837,6 +4618,95 @@ void Dx12Device::draw(rhi_geometry_t *handle, int ninstances) {
     if (!native) return;
     const size_t uniform_bytes = (pipeline.package->uniform_bytes + size_t(255)) & ~size_t(255);
     const unsigned sampler_count = (unsigned)pipeline.package->sampler_count;
+    auto sampler_desc = [&](const Texture *texture) {
+        D3D12_SAMPLER_DESC sampler = {};
+        sampler.Filter = texture->shadow ? D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT :
+                         texture->filter == RHI_FILTER_MIPMAP && anisotropy_ > 1.f ? D3D12_FILTER_ANISOTROPIC :
+                         texture->filter == RHI_FILTER_NEAREST ? D3D12_FILTER_MIN_MAG_MIP_POINT :
+                         texture->filter == RHI_FILTER_MIPMAP ? D3D12_FILTER_MIN_MAG_MIP_LINEAR :
+                                                               D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = texture->wrap == RHI_WRAP_REPEAT ?
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxAnisotropy = texture->filter == RHI_FILTER_MIPMAP && !texture->shadow ?
+                                (UINT)anisotropy_ : 1;
+        sampler.ComparisonFunc = texture->shadow ? D3D12_COMPARISON_FUNC_LESS_EQUAL :
+                                                   D3D12_COMPARISON_FUNC_NEVER;
+        sampler.MaxLOD = (float)(texture->mip_levels - 1);
+        return sampler;
+    };
+    auto srv_desc = [](const Texture *texture) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+        srv.Format = texture->depth ? DXGI_FORMAT_R32_FLOAT : texture->format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = texture->mip_levels;
+        return srv;
+    };
+    D3D12_GPU_VIRTUAL_ADDRESS uniform_address = 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv_table = {}, sampler_table = {};
+    bool ringed = false;
+    if (pipeline.cache_draws && draw_ring_ready(frame_index_) &&
+        draw_ring_uniform_used_[frame_index_] + uniform_bytes <= draw_ring_uniform_bytes_ &&
+        draw_ring_srv_used_[frame_index_] + sampler_count <= draw_ring_srv_capacity_) {
+        // the sampler table: shared by every draw with the same sampler states, written once
+        bool samplers_ok = true;
+        if (sampler_count) {
+            std::string key;
+            key.reserve(sampled.size() * sizeof(D3D12_SAMPLER_DESC));
+            for (const Texture *texture : sampled) {
+                const D3D12_SAMPLER_DESC d = sampler_desc(texture);
+                key.append(reinterpret_cast<const char *>(&d), sizeof d);
+            }
+            const UINT sampler_step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            auto found = draw_ring_sampler_tables_.find(key);
+            if (found == draw_ring_sampler_tables_.end()) {
+                if (draw_ring_sampler_used_ + sampler_count > draw_ring_sampler_capacity_) {
+                    samplers_ok = false;
+                } else {
+                    D3D12_CPU_DESCRIPTOR_HANDLE cpu = draw_ring_samplers_->GetCPUDescriptorHandleForHeapStart();
+                    cpu.ptr += (SIZE_T)draw_ring_sampler_used_ * sampler_step;
+                    for (const Texture *texture : sampled) {
+                        const D3D12_SAMPLER_DESC d = sampler_desc(texture);
+                        device_->CreateSampler(&d, cpu);
+                        cpu.ptr += sampler_step;
+                    }
+                    found = draw_ring_sampler_tables_.emplace(std::move(key), draw_ring_sampler_used_).first;
+                    draw_ring_sampler_used_ += sampler_count;
+                }
+            }
+            if (samplers_ok) {
+                sampler_table = draw_ring_samplers_->GetGPUDescriptorHandleForHeapStart();
+                sampler_table.ptr += (UINT64)found->second * sampler_step;
+            }
+        }
+        if (samplers_ok) {
+            GeometryBuffer &ring = draw_ring_uniforms_[frame_index_];
+            const size_t offset = draw_ring_uniform_used_[frame_index_];
+            unsigned char *dst = static_cast<unsigned char *>(ring.mapped) + offset;
+            std::memcpy(dst, pipeline.uniforms.data(), pipeline.package->uniform_bytes);
+            if (uniform_bytes > pipeline.package->uniform_bytes)
+                std::memset(dst + pipeline.package->uniform_bytes, 0, uniform_bytes - pipeline.package->uniform_bytes);
+            uniform_address = ring.resource->GetGPUVirtualAddress() + offset;
+            draw_ring_uniform_used_[frame_index_] += uniform_bytes;
+            if (sampler_count) {
+                const UINT srv_step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                ID3D12DescriptorHeap *heap = draw_ring_srv_[frame_index_];
+                D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+                cpu.ptr += (SIZE_T)draw_ring_srv_used_[frame_index_] * srv_step;
+                srv_table = heap->GetGPUDescriptorHandleForHeapStart();
+                srv_table.ptr += (UINT64)draw_ring_srv_used_[frame_index_] * srv_step;
+                for (const Texture *texture : sampled) {
+                    const D3D12_SHADER_RESOURCE_VIEW_DESC d = srv_desc(texture);
+                    device_->CreateShaderResourceView(texture->resource, &d, cpu);
+                    cpu.ptr += srv_step;
+                }
+                draw_ring_srv_used_[frame_index_] += sampler_count;
+                bind_draw_heaps(heap, draw_ring_samplers_);
+            }
+            ringed = true;
+        }
+    }
+    if (!ringed) {
     NativeDrawResources draw_resources;
     const uint64_t cache_key = native_draw_key(uniform_bytes, sampler_count);
     auto cached = pipeline.cache_draws ? cached_native_draws_.find(cache_key) : cached_native_draws_.end();
@@ -3878,39 +4748,26 @@ void Dx12Device::draw(rhi_geometry_t *handle, int ninstances) {
         const UINT srv_step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const UINT sampler_step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         for (const Texture *texture : sampled) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-            srv.Format = texture->depth ? DXGI_FORMAT_R32_FLOAT : texture->format;
-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Texture2D.MipLevels = texture->mip_levels;
+            const D3D12_SHADER_RESOURCE_VIEW_DESC srv = srv_desc(texture);
             device_->CreateShaderResourceView(texture->resource, &srv, srv_handle);
-            D3D12_SAMPLER_DESC sampler = {};
-            sampler.Filter = texture->shadow ? D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT :
-                             texture->filter == RHI_FILTER_MIPMAP && anisotropy_ > 1.f ? D3D12_FILTER_ANISOTROPIC :
-                             texture->filter == RHI_FILTER_NEAREST ? D3D12_FILTER_MIN_MAG_MIP_POINT :
-                             texture->filter == RHI_FILTER_MIPMAP ? D3D12_FILTER_MIN_MAG_MIP_LINEAR :
-                                                                   D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-            sampler.AddressU = sampler.AddressV = sampler.AddressW = texture->wrap == RHI_WRAP_REPEAT ?
-                D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            sampler.MaxAnisotropy = texture->filter == RHI_FILTER_MIPMAP && !texture->shadow ?
-                                    (UINT)anisotropy_ : 1;
-            sampler.ComparisonFunc = texture->shadow ? D3D12_COMPARISON_FUNC_LESS_EQUAL :
-                                                       D3D12_COMPARISON_FUNC_NEVER;
-            sampler.MaxLOD = (float)(texture->mip_levels - 1);
+            const D3D12_SAMPLER_DESC sampler = sampler_desc(texture);
             device_->CreateSampler(&sampler, sampler_handle);
             srv_handle.ptr += srv_step;
             sampler_handle.ptr += sampler_step;
         }
-        ID3D12DescriptorHeap *heaps[] = {srv_heap, sampler_heap};
-        command_list_->SetDescriptorHeaps(2, heaps);
+        bind_draw_heaps(srv_heap, sampler_heap);
+        srv_table = srv_heap->GetGPUDescriptorHandleForHeapStart();
+        sampler_table = sampler_heap->GetGPUDescriptorHandleForHeapStart();
     }
     retired_native_draws_[frame_index_].push_back(draw_resources);
+    uniform_address = draw_resources.uniforms.resource->GetGPUVirtualAddress();
+    }
     command_list_->SetGraphicsRootSignature(pipeline.root);
     command_list_->SetPipelineState(native);
-    command_list_->SetGraphicsRootConstantBufferView(0, draw_resources.uniforms.resource->GetGPUVirtualAddress());
+    command_list_->SetGraphicsRootConstantBufferView(0, uniform_address);
     if (pipeline.package->sampler_count) {
-        command_list_->SetGraphicsRootDescriptorTable(1, srv_heap->GetGPUDescriptorHandleForHeapStart());
-        command_list_->SetGraphicsRootDescriptorTable(2, sampler_heap->GetGPUDescriptorHandleForHeapStart());
+        command_list_->SetGraphicsRootDescriptorTable(1, srv_table);
+        command_list_->SetGraphicsRootDescriptorTable(2, sampler_table);
     }
     command_list_->IASetPrimitiveTopology(pipeline.package->patch_vertices ?
         static_cast<D3D_PRIMITIVE_TOPOLOGY>(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST +
@@ -3995,6 +4852,13 @@ int dx12_shutdown_wait_failure_probe() {
 int dx12_shutdown_device_removed_probe() {
 #ifdef MARE_DX12_HEADERS
     return static_cast<Dx12Device &>(dx12_device()).shutdown_device_removed_probe();
+#else
+    return -1;
+#endif
+}
+int dx12_removed_resource_release_probe() {
+#ifdef MARE_DX12_HEADERS
+    return static_cast<Dx12Device &>(dx12_device()).removed_resource_release_probe();
 #else
     return -1;
 #endif
@@ -4105,6 +4969,21 @@ int dx12_texture_device_removed_probe() {
     return static_cast<Dx12Device &>(dx12_device()).texture_device_removed_probe();
 #else
     return -1;
+#endif
+}
+int dx12_texture_retention_failure_probe() {
+#ifdef MARE_DX12_HEADERS
+    return static_cast<Dx12Device &>(dx12_device()).texture_retention_failure_probe();
+#else
+    return -1;
+#endif
+}
+int dx12_arm_texture_frame_retention_failure(int stage) {
+#ifdef MARE_DX12_HEADERS
+    return static_cast<Dx12Device &>(dx12_device()).arm_texture_frame_retention_failure(stage);
+#else
+    (void)stage;
+    return 0;
 #endif
 }
 int dx12_target_creation_failure_probe(int mode, bool lost, bool in_frame) {

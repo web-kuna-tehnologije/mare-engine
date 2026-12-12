@@ -3,6 +3,12 @@
 // LOD check, import validation - and the measured hull sections (asset_section_*).
 
 #include "asset_internal.hh"
+#include "asset_autolod.hh"
+#include <string>
+#include <filesystem>
+#include <climits>
+#include <cstdint>
+#include <atomic>
 
 namespace mare::assets {
 
@@ -95,12 +101,31 @@ int AssetRegistry::asset_build_lod(asset_t *a, int li, gltf_model_t *m, const fl
     const asset_lod_desc_t *ld = &d->lod[li];
     asset_lod_t *L = &a->lod[li];
     int nv = 0, ni = 0, total = 0;
-    for (int p = 0; p < m->nprims; ++p) if (asset_prim_in_lod(&m->prims[p], ld)) total += m->prims[p].nindices;
+    for (int p = 0; p < m->nprims; ++p) if (asset_prim_in_lod(&m->prims[p], ld)) {
+        int count = m->prims[p].nindices;
+        if (count < 0 || count > INT_MAX - total) {
+            snprintf(a->error, sizeof a->error, "LOD %d: index count overflow", li);
+            return 0;
+        }
+        total += count;
+    }
     if (!total) { snprintf(a->error, sizeof a->error, "LOD %d: no geometry%s%s in %s", li, ld->node[0] ? " for node " : "", ld->node, ld->file); return 0; }
+    if (m->nverts <= 0 || (size_t)m->nverts > SIZE_MAX / sizeof(int) ||
+        (size_t)total > SIZE_MAX / (ASSET_VERT_FLOATS * sizeof(float)) ||
+        (size_t)total > SIZE_MAX / sizeof(unsigned)) {
+        snprintf(a->error, sizeof a->error, "LOD %d: invalid or oversized geometry", li);
+        return 0;
+    }
     // vertices are re-emitted per primitive: material data is per vertex in the builder format
     int *remap = (int *)malloc((size_t)m->nverts * sizeof *remap);
     L->verts = (float *)malloc((size_t)total * ASSET_VERT_FLOATS * sizeof(float));   // upper bound, shrunk below
     L->idx = (unsigned *)malloc((size_t)total * sizeof *L->idx);
+    if (!remap || !L->verts || !L->idx) {
+        free(remap); free(L->verts); free(L->idx);
+        L->verts = nullptr; L->idx = nullptr;
+        snprintf(a->error, sizeof a->error, "LOD %d: cannot allocate geometry", li);
+        return 0;
+    }
     for (int p = 0; p < m->nprims; ++p) {
         const gltf_prim_t *pr = &m->prims[p];
         if (!asset_prim_in_lod(pr, ld)) continue;
@@ -130,7 +155,14 @@ int AssetRegistry::asset_build_lod(asset_t *a, int li, gltf_model_t *m, const fl
         }
     }
     free(remap);
-    L->verts = (float *)realloc(L->verts, (size_t)nv * ASSET_VERT_FLOATS * sizeof(float));
+    float *smaller = (float *)realloc(L->verts, (size_t)nv * ASSET_VERT_FLOATS * sizeof(float));
+    if (!smaller) {
+        free(L->verts); free(L->idx);
+        L->verts = nullptr; L->idx = nullptr;
+        snprintf(a->error, sizeof a->error, "LOD %d: cannot resize geometry", li);
+        return 0;
+    }
+    L->verts = smaller;
     L->nverts = nv; L->nidx = ni; L->dist = ld->dist; L->px = ld->px; L->gpu = 0;
     a->cpu_bytes += (size_t)nv * ASSET_VERT_FLOATS * sizeof(float) + (size_t)ni * sizeof(unsigned);
     return 1;
@@ -169,6 +201,57 @@ void AssetRegistry::asset_tex_prepass(asset_t *a, gltf_model_t *models, const in
 // gradient a 3x3 Sobel with wrap, strength tuned so planking seams and hull strakes read as
 // relief under a raking sun without turning a flat panel into corrugated iron. The v1 scans
 // ship no normal maps; this is what stands in until an author paints one.
+// Embedded base-colour images are halved with a 2x2 box filter until neither side exceeds the
+// cap. A 4096^2 hull albedo plus its derived normal map was a 64 MiB upload with mip generation
+// in one frame (50-150 ms GL submit spikes on the 2026-12-11 route) for detail a strategic
+// camera never resolves. Runs on the DECODE worker, before the normal map is derived, and the
+// source reload path applies the same cap so a re-read image matches the resident size.
+// MARE_ASSET_TEXTURE_MAX: the cap in texels (default 2048; 0 keeps full size).
+static std::atomic<int> asset_texture_cap_option{2048};
+
+void asset_texture_max_dim_set(int texels) {
+    asset_texture_cap_option.store(texels <= 0 ? 0 : texels < 64 ? 64 : texels > 16384 ? 16384 : texels,
+                                   std::memory_order_relaxed);
+}
+
+int asset_texture_max_dim(void) {
+    static const int env_cap = [] {
+        const char *setting = getenv("MARE_ASSET_TEXTURE_MAX");
+        if (!setting || !*setting) return -1;
+        char *end = nullptr;
+        const long value = strtol(setting, &end, 10);
+        if (end == setting || *end || value < 0) {
+            LOG_ERROR("asset", "MARE_ASSET_TEXTURE_MAX must be 0 or a texel count; using 2048");
+            return 2048;
+        }
+        return value == 0 ? 0 : (int)(value < 64 ? 64 : value > 16384 ? 16384 : value);
+    }();
+    return env_cap >= 0 ? env_cap : asset_texture_cap_option.load(std::memory_order_relaxed);
+}
+
+bool asset_image_cap(asset_image_t *image, int max_dim) {
+    if (!image || !image->px || max_dim <= 0) return true;
+    while (image->w > max_dim || image->h > max_dim) {
+        const int w = image->w > 1 ? image->w / 2 : 1, h = image->h > 1 ? image->h / 2 : 1;
+        unsigned char *out = (unsigned char *)malloc((size_t)w * h * 3);
+        if (!out) return false;
+        const int sx = image->w > 1 ? 2 : 1, sy = image->h > 1 ? 2 : 1;
+        for (int y = 0; y < h; ++y) {
+            const unsigned char *r0 = image->px + (size_t)(y * sy) * image->w * 3;
+            const unsigned char *r1 = image->px + (size_t)(y * sy + sy - 1) * image->w * 3;
+            unsigned char *o = out + (size_t)y * w * 3;
+            for (int x = 0; x < w; ++x) {
+                const int a = x * sx * 3, b = (x * sx + sx - 1) * 3;
+                for (int c = 0; c < 3; ++c)
+                    o[x * 3 + c] = (unsigned char)((r0[a + c] + r0[b + c] + r1[a + c] + r1[b + c] + 2) / 4);
+            }
+        }
+        free(image->px);   // stb's default allocator is malloc/free (stb_impl.cc sets no override)
+        image->px = out; image->w = w; image->h = h;
+    }
+    return true;
+}
+
 void asset_normal_from_albedo(const asset_image_t *src, asset_image_t *out, float strength) {
     int w = src->w, h = src->h;
     out->px = NULL; out->w = out->h = 0;
@@ -199,7 +282,197 @@ void asset_normal_from_albedo(const asset_image_t *src, asset_image_t *out, floa
 }
 
 // the CPU build proper, from parsed models. `a` is the private copy; nothing else may look at it.
-int AssetRegistry::asset_build_models(asset_t *a, gltf_model_t *models, int *model_of) {
+
+// PROPOSALS.md point 4: a single heavy LOD (the gen1/gen4 ship scans, ~300k triangles) gets a
+// generated ladder, so distant ships, the strategic view and the shadow cascades (which cast
+// from the coarsest LOD) stop drawing the full scan, and LOD 0 is uploaded only when a ship is
+// actually close (the commit queues every LOD but the finest). Authored ladders are untouched.
+int asset_auto_lod_min_tris(void) {
+    static const int min_tris = autolod::min_source_tris_from(getenv("MARE_ASSET_AUTO_LOD"));
+    return min_tris;
+}
+
+int asset_generate_lods(asset_t *a, int min_tris) {
+    if (!a || min_tris <= 0 || a->nlods != 1 || a->desc.nlods != 1) return 0;
+    const asset_lod_t *L0 = &a->lod[0];
+    if (!L0->verts || !L0->idx || L0->nidx / 3 < min_tris) return 0;
+    const double t0 = diag_now();
+    const int src_tris = L0->nidx / 3;
+    int prev_tris = src_tris, cells = 0, made = 0;
+    char ladder[160]; int used = snprintf(ladder, sizeof ladder, "%d", src_tris);
+    for (int level = 0; level < autolod::max_levels && a->nlods < ASSET_MAX_LODS; ++level) {
+        const int target = (int)(src_tris * autolod::level_ratio[level]);
+        if (target < autolod::min_level_tris) break;
+        if (!cells) cells = std::max(4, (int)sqrtf((float)target));
+        autolod::Mesh m;
+        // LOD 1 clusters the scan itself; each coarser level clusters the level before it, which
+        // is a fraction of the size and keeps the import time of a 300k-triangle hull down
+        const asset_lod_t *src = &a->lod[a->nlods - 1];
+        if (!autolod::simplify(src->verts, src->nverts, src->idx, src->nidx, target, a->desc.uv_tex != 0, m, cells)) {
+            LOG_INFO("asset", "'%s': generated LOD %d found no grid under %d triangles; the ladder ends at LOD %d",
+                     a->desc.name, a->nlods, target, a->nlods - 1);
+            break;
+        }
+        if (m.tris() > prev_tris * 7 / 10) break;   // the grid stopped reducing: the ladder ends here
+        asset_lod_t *L = &a->lod[a->nlods];
+        const size_t vbytes = m.verts.size() * sizeof(float), ibytes = m.idx.size() * sizeof(unsigned);
+        float *v = (float *)malloc(vbytes);
+        unsigned *ix = (unsigned *)malloc(ibytes);
+        if (!v || !ix) { free(v); free(ix); break; }
+        memcpy(v, m.verts.data(), vbytes); memcpy(ix, m.idx.data(), ibytes);
+        memset(L, 0, sizeof *L);
+        L->verts = v; L->nverts = (int)(m.verts.size() / ASSET_VERT_FLOATS);
+        L->idx = ix; L->nidx = (int)m.idx.size();
+        L->px = autolod::level_px[level]; L->dist = 0.f;
+        a->cpu_bytes += vbytes + ibytes;
+        a->nlods++; made++;
+        prev_tris = m.tris();
+        if (used > 0 && used < (int)sizeof ladder) used += snprintf(ladder + used, sizeof ladder - used, " -> %d", prev_tris);
+    }
+    if (made)
+        LOG_INFO("asset", "'%s': generated %d LOD%s (%s triangles) in %.0f ms (MARE_ASSET_AUTO_LOD)",
+                  a->desc.name, made, made == 1 ? "" : "s", ladder, (diag_now() - t0) * 1000.0);
+    return made;
+}
+
+// Generated ladders are cached on disk (MARE_AUTOLOD_CACHE, default cache/autolod; empty = off),
+// keyed by a hash of LOD 0 itself, so a hull pays the clustering once rather than at every load
+// (~230 ms per 300k-triangle scan on a DECODE worker). A changed scan hashes differently, and a
+// file that does not match exactly is ignored and rewritten.
+static const char *asset_autolod_cache_dir(void) {
+    static const char *dir = [] {
+        const char *env = getenv("MARE_AUTOLOD_CACHE");
+        return env ? env : "cache/autolod";
+    }();
+    return dir;
+}
+
+static uint64_t asset_autolod_key(const asset_t *a) {
+    const asset_lod_t *L0 = &a->lod[0];
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](const void *data, size_t n) {
+        const unsigned char *p = static_cast<const unsigned char *>(data);
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    };
+    const int header[4] = { 1 /* format */, a->desc.uv_tex != 0, L0->nverts, L0->nidx };
+    mix(header, sizeof header);
+    mix(autolod::level_ratio, sizeof autolod::level_ratio);
+    mix(autolod::level_px, sizeof autolod::level_px);
+    mix(L0->verts, (size_t)L0->nverts * ASSET_VERT_FLOATS * sizeof(float));
+    mix(L0->idx, (size_t)L0->nidx * sizeof(unsigned));
+    return h;
+}
+
+static std::string asset_autolod_path(const char *dir, const asset_t *a, uint64_t key) {
+    char name[96];
+    snprintf(name, sizeof name, "%.60s-%016llx.lods", a->desc.name, (unsigned long long)key);
+    for (char *c = name; *c; ++c) if (*c == '/' || *c == '\\' || *c == ':') *c = '_';
+    return std::string(dir) + "/" + name;
+}
+
+static int asset_autolod_load(asset_t *a, const std::string &path) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    int header[2] = {};
+    int made = 0;
+    if (fread(header, sizeof header, 1, f) == 1 && header[0] == 0x444c414d /* MALD */ &&
+        header[1] > 0 && header[1] <= ASSET_MAX_LODS - 1) {
+        for (int level = 0; level < header[1]; ++level) {
+            float px = 0.f; int counts[2] = {};
+            if (fread(&px, sizeof px, 1, f) != 1 || fread(counts, sizeof counts, 1, f) != 1 ||
+                counts[0] <= 0 || counts[1] < 3 || counts[0] > a->lod[0].nverts || counts[1] > a->lod[0].nidx) { made = -1; break; }
+            const size_t vbytes = (size_t)counts[0] * ASSET_VERT_FLOATS * sizeof(float), ibytes = (size_t)counts[1] * sizeof(unsigned);
+            float *v = (float *)malloc(vbytes);
+            unsigned *ix = (unsigned *)malloc(ibytes);
+            bool ok = v && ix && fread(v, vbytes, 1, f) == 1 && fread(ix, ibytes, 1, f) == 1;
+            for (int i = 0; ok && i < counts[1]; ++i) ok = ix[i] < (unsigned)counts[0];
+            if (!ok) { free(v); free(ix); made = -1; break; }
+            asset_lod_t *L = &a->lod[a->nlods];
+            memset(L, 0, sizeof *L);
+            L->verts = v; L->nverts = counts[0]; L->idx = ix; L->nidx = counts[1]; L->px = px;
+            a->cpu_bytes += vbytes + ibytes;
+            a->nlods++; made++;
+        }
+    } else made = -1;
+    const bool tail = made > 0 && fgetc(f) == EOF;
+    fclose(f);
+    if (made > 0 && tail) return made;
+    // a truncated or foreign file: drop whatever was read and regenerate
+    while (a->nlods > 1) {
+        asset_lod_t *L = &a->lod[--a->nlods];
+        a->cpu_bytes -= (size_t)L->nverts * ASSET_VERT_FLOATS * sizeof(float) + (size_t)L->nidx * sizeof(unsigned);
+        free(L->verts); free(L->idx); memset(L, 0, sizeof *L);
+    }
+    return 0;
+}
+
+// A changed scan hashes to a new file and the old one would stay forever: after a new ladder is
+// written, older ladders of the same asset (same "<name>-" + 16 hex digits + ".lods") and
+// abandoned temporaries of it are removed. Other assets' files are never touched.
+static void asset_autolod_prune(const char *dir, const std::string &kept) {
+    namespace fs = std::filesystem;
+    const std::string kept_name = fs::path(kept).filename().string();
+    const size_t dash = kept_name.size() - 22;              // "-" + 16 hex + ".lods"
+    if (kept_name.size() < 23 || kept_name[dash] != '-') return;
+    const std::string prefix = kept_name.substr(0, dash + 1);
+    auto is_hex16 = [](const std::string &s, size_t at) {
+        if (s.size() < at + 16) return false;
+        for (size_t i = at; i < at + 16; ++i)
+            if (!isxdigit((unsigned char)s[i])) return false;
+        return true;
+    };
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name == kept_name || name.compare(0, prefix.size(), prefix) || !is_hex16(name, prefix.size()))
+            continue;
+        const std::string rest = name.substr(prefix.size() + 16);
+        if (rest == ".lods" || rest.compare(0, 9, ".lods.tmp") == 0) {
+            std::error_code rm;
+            if (fs::remove(it->path(), rm)) LOG_DEBUG("asset", "auto-LOD cache: removed stale %s", name.c_str());
+        }
+    }
+}
+
+static void asset_autolod_save(const asset_t *a, const char *dir, const std::string &path) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string tmp = path + ".tmp" + std::to_string((unsigned long long)(diag_now() * 1e6));
+    FILE *f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const int header[2] = { 0x444c414d, a->nlods - 1 };
+    bool ok = fwrite(header, sizeof header, 1, f) == 1;
+    for (int l = 1; ok && l < a->nlods; ++l) {
+        const asset_lod_t *L = &a->lod[l];
+        const int counts[2] = { L->nverts, L->nidx };
+        ok = fwrite(&L->px, sizeof L->px, 1, f) == 1 && fwrite(counts, sizeof counts, 1, f) == 1 &&
+             fwrite(L->verts, (size_t)L->nverts * ASSET_VERT_FLOATS * sizeof(float), 1, f) == 1 &&
+             fwrite(L->idx, (size_t)L->nidx * sizeof(unsigned), 1, f) == 1;
+    }
+    ok = fclose(f) == 0 && ok;
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if (!ok || ec) { std::filesystem::remove(tmp, ec); return; }
+    asset_autolod_prune(dir, path);
+}
+
+int asset_generate_lods_cached(asset_t *a, int min_tris, const char *dir) {
+    if (!a || min_tris <= 0 || a->nlods != 1 || a->desc.nlods != 1) return 0;
+    const asset_lod_t *L0 = &a->lod[0];
+    if (!L0->verts || !L0->idx || L0->nidx / 3 < min_tris) return 0;
+    if (!dir || !*dir) return asset_generate_lods(a, min_tris);
+    const double t0 = diag_now();
+    const std::string path = asset_autolod_path(dir, a, asset_autolod_key(a));
+    if (const int loaded = asset_autolod_load(a, path)) {
+        LOG_DEBUG("asset", "'%s': %d generated LODs from the cache in %.0f ms", a->desc.name, loaded, (diag_now() - t0) * 1000.0);
+        return loaded;
+    }
+    const int made = asset_generate_lods(a, min_tris);
+    if (made) asset_autolod_save(a, dir, path);
+    return made;
+}
+
+int AssetRegistry::asset_build_models(asset_t *a, gltf_model_t *models, int *model_of,
+                                      const char (*paths)[ASSET_SOURCE_PATH]) {
     const asset_desc_t *d = &a->desc;
     texbake_t tex[ASSET_MAX_TEXBAKE]; int ntex = 0;
     float pivot[3] = {0,0,0}, scale = d->scale_factor;
@@ -424,14 +697,29 @@ int AssetRegistry::asset_build_models(asset_t *a, gltf_model_t *models, int *mod
         for (int i = 0; i < ntex; ++i) if (tex[i].px) {
             a->albedo.px = tex[i].px; a->albedo.w = tex[i].w; a->albedo.h = tex[i].h; tex[i].px = NULL;
             a->img_src[0] = 0; a->img_src_index = tex[i].image;          // 0.23.7 (478): remember where it came from
+            memcpy(a->img_src_dir, d->dir, sizeof a->img_src_dir);
             for (int li = 0; li < d->nlods && li < ASSET_MAX_LODS; ++li)
-                if (&models[model_of[li]] == tex[i].model) { snprintf(a->img_src, sizeof a->img_src, "%s/%s", d->dir, d->lod[li].file); break; }
+                if (&models[model_of[li]] == tex[i].model) {
+                    const char *path = paths[model_of[li]];
+                    if (strlen(path) < sizeof a->img_src)
+                        memcpy(a->img_src, path, strlen(path) + 1);
+                    else
+                        LOG_ERROR("asset", "'%s': embedded image source path is too long to restore: %s", d->name, path);
+                    break;
+                }
+            const int full_w = a->albedo.w, full_h = a->albedo.h;
+            if (!asset_image_cap(&a->albedo, asset_texture_max_dim()))
+                LOG_WARN("asset", "'%s': cannot allocate reduced albedo; keeping %dx%d", d->name, full_w, full_h);
+            else if (a->albedo.w != full_w)
+                LOG_DEBUG("asset", "'%s': embedded albedo %dx%d reduced to %dx%d (MARE_ASSET_TEXTURE_MAX)",
+                          d->name, full_w, full_h, a->albedo.w, a->albedo.h);
             asset_normal_from_albedo(&a->albedo, &a->normal, 2.0f);
             a->cpu_bytes += (size_t)a->albedo.w * a->albedo.h * 3 + (size_t)a->normal.w * a->normal.h * 3;
             break;
         }
         if (!a->albedo.px) a->desc.uv_tex = 0;   // decode failed: the LODs carry UVs for nothing, but a flat-grey hull beats no hull
     }
+    if (ok) asset_generate_lods_cached(a, asset_auto_lod_min_tris(), asset_autolod_cache_dir());
     for (int i = 0; i < ntex; ++i) if (tex[i].px) {
 #ifndef ASSET_NO_STB
         stbi_image_free(tex[i].px);

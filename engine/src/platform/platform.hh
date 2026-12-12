@@ -40,11 +40,14 @@ struct WindowDesc {
     bool srgb = false;           // an sRGB-capable default framebuffer
     bool debug = false;          // a debug context
     bool no_error = false;       // a no-error context (retail)
+    bool gl_robust = false;      // request reset notification for recoverable GL contexts
     bool decorated = true;
     bool transparent = false;    // a transparent framebuffer
     bool centered = false;       // centred on the primary monitor's work area
     bool maximized = false;      // maximised once created
     bool fullscreen = false;     // on the primary monitor at its own mode
+    bool positioned = false;     // place the content area at (x, y) instead of the system default
+    int  x = 0, y = 0;
 };
 
 // 0.23.8: what happened to a key since the last poll, in GLFW's vocabulary - a UI needs the
@@ -113,6 +116,25 @@ public:
     // an id (-1 when unsupported); set_cursor(-1) restores the system arrow.
     virtual int create_cursor(const unsigned char *rgba, int w, int h, int hot_x, int hot_y) { (void)rgba; (void)w; (void)h; (void)hot_x; (void)hot_y; return -1; }
     virtual void set_cursor(int id) { (void)id; }
+    // GL context loss (GL_LOSE_CONTEXT_ON_RESET): a context cannot be swapped out from under a
+    // window, so this makes a replacement WINDOW with a fresh context from `desc` (the renderer's
+    // hints) that keeps this one's title, position, size, maximised state, display mode,
+    // visibility, swap interval and pending close. The new context is current on return; this
+    // window is untouched (the caller destroys it once the replacement is usable, or keeps it
+    // when this returns null). Custom cursors are not carried over. Null when unsupported.
+    virtual std::unique_ptr<Window> recreate(const WindowDesc &desc) { (void)desc; return nullptr; }
+    // GL context loss, in place (preferred over recreate): a new context on THIS window's native
+    // drawable (Windows: the same HWND/HDC and pixel format, through wglCreateContextAttribsARB
+    // with the version, profile, debug/no-error and robustness `desc` asks for). The window is not
+    // touched - input callbacks, display mode, position, size and cursors stay as they are, so
+    // nothing flickers. The new context is current when `ready(user)` runs (the place to reload GL
+    // entry points); if ready returns false, or the context cannot be made, the new context is
+    // deleted, the old one is current again and this returns false (the caller reloads the old
+    // entry points and may fall back to recreate). On success the old context is deleted and the
+    // window's swap interval is applied to the new one. False when unsupported (non-Windows).
+    virtual bool recreate_context(const WindowDesc &desc, bool (*ready)(void *), void *user) {
+        (void)desc; (void)ready; (void)user; return false;
+    }
 };
 
 // Defined by the backend target that is linked (mare_platform_glfw today). A program that links

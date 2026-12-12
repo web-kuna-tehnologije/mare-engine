@@ -26,6 +26,10 @@ int vulkan_viewport_probe();
 int vulkan_viewport_failure_probe();
 int vulkan_resource_idle_failure_probe(int mode);
 int vulkan_texture_device_lost_probe(int mode); // simulated allocation loss; image/memory/bind/view/sampler
+int vulkan_texture_retention_failure_probe();
+int dx12_texture_retention_failure_probe();
+int vulkan_arm_texture_frame_retention_failure(int stage);
+int dx12_arm_texture_frame_retention_failure(int stage);
 int vulkan_frame_device_lost_probe();
 int vulkan_swapchain_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int vulkan_frame_failure_probe(int present); // diagnostic injection
@@ -36,6 +40,7 @@ int vulkan_zero_extent_probe(); // diagnostic injection during swapchain rebuild
 int vulkan_initial_zero_extent_probe(int width, int height); // diagnostic injection before initialization
 int vulkan_shutdown_wait_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int vulkan_shutdown_device_lost_probe(); // diagnostic injection after real idle: 1 passed, 0 failed, -1 unavailable
+int vulkan_lost_resource_release_probe();
 int vulkan_shadow_wait_failure_probe(); // diagnostic injection
 int vulkan_selftest_wait_failure_probe(); // diagnostic injection
 int vulkan_render_wait_failure_probe(int submission); // diagnostic injection
@@ -70,6 +75,7 @@ int dx12_target_creation_failure_probe(int mode, bool lost, bool in_frame);
 int dx12_signal_failure_probe();      // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int dx12_shutdown_wait_failure_probe(); // diagnostic injection: 1 passed, 0 failed, -1 unavailable
 int dx12_shutdown_device_removed_probe(); // simulated removal after real GPU idle
+int dx12_removed_resource_release_probe();
 int dx12_transfer_wait_failure_probe(const rhi_texture_t *); // diagnostic injection
 int dx12_texture_update_failure_probe(rhi_texture_t *, int depth);
 int dx12_depth_read_failure_probe();
@@ -123,7 +129,7 @@ struct UnsupportedDevice : Device {
     void target_begin(const rhi_target_t *, float, float, float) override { unsupported("offscreen target"); }
     void target_resume(const rhi_target_t *) override { unsupported("target resume"); }
     void backbuffer(int, int) override { unsupported("backbuffer bind"); }
-    void read_pixels(int, int, int, int, unsigned char *) override { unsupported("pixel readback"); }
+    int read_pixels(int, int, int, int, unsigned char *) override { unsupported("pixel readback"); return 0; }
     int target_read_rgba8(const rhi_target_t *, unsigned char *, size_t) override { unsupported("target color readback"); return 0; }
     void read_depth(const rhi_target_t *, float *) override { unsupported("depth readback"); }
     int tessellation_supported() override { return 0; }
@@ -166,6 +172,7 @@ struct UnsupportedDevice : Device {
     void query_begin(unsigned) override { unsupported("occlusion query"); }
     void query_end() override { unsupported("occlusion query"); }
     int query_result(unsigned, int *) override { return 0; }
+    void query_destroy(unsigned) override { }
     void color_write(int) override { unsupported("color mask"); }
     float anisotropy() override { return 1.f; }
     float anisotropy_max() override { return 1.f; }

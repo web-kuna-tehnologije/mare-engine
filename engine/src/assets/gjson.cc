@@ -7,6 +7,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <climits>
+#include <cstdint>
 
 extern "C" {
 #include "gjson.h"
@@ -15,7 +17,15 @@ extern "C" {
 // the tokenizer internals stay private to this file
 namespace {
 static int jpush(gjson_t *j, gjtype_t type, int start) {
-    if (j->ntok == j->cap) { j->cap = j->cap ? j->cap * 2 : 256; j->t = (gjtok_t *)realloc(j->t, j->cap * sizeof *j->t); }
+    if (j->ntok == j->cap) {
+        if (j->cap > INT_MAX / 2) return -2;
+        int next = j->cap ? j->cap * 2 : 256;
+        if ((size_t)next > SIZE_MAX / sizeof *j->t) return -2;
+        gjtok_t *tokens = (gjtok_t *)realloc(j->t, (size_t)next * sizeof *j->t);
+        if (!tokens) return -2;
+        j->t = tokens;
+        j->cap = next;
+    }
     gjtok_t *t = &j->t[j->ntok];
     t->type = (unsigned char)type; t->start = start; t->len = 0; t->ntok = 1; t->nchild = 0;
     return j->ntok++;
@@ -26,6 +36,7 @@ static int jparse_value(gjson_t *j, int *i, int depth);
 
 static int jparse_string(gjson_t *j, int *i) {   // *i at the opening quote
     int tok = jpush(j, JS_STR, *i + 1);
+    if (tok < 0) return tok;
     for ((*i)++; *i < j->n; (*i)++) {
         if (j->s[*i] == '\\') { (*i)++; continue; }
         if (j->s[*i] == '"') { j->t[tok].len = *i - j->t[tok].start; (*i)++; return tok; }
@@ -40,6 +51,7 @@ static int jparse_value(gjson_t *j, int *i, int depth) {
     if (c == '"') return jparse_string(j, i);
     if (c == '{' || c == '[') {
         int tok = jpush(j, c == '{' ? JS_OBJ : JS_ARR, *i);
+        if (tok < 0) return tok;
         char close = c == '{' ? '}' : ']';
         (*i)++;
         for (;;) {
@@ -48,12 +60,15 @@ static int jparse_value(gjson_t *j, int *i, int depth) {
             if (j->s[*i] == close) { (*i)++; break; }
             if (j->t[tok].nchild) { if (j->s[*i] != ',') return -1; (*i)++; jws(j, i); }
             if (close == '}') {
-                if (*i >= j->n || j->s[*i] != '"' || jparse_string(j, i) < 0) return -1;
+                if (*i >= j->n || j->s[*i] != '"') return -1;
+                int key = jparse_string(j, i);
+                if (key < 0) return key;
                 jws(j, i);
                 if (*i >= j->n || j->s[*i] != ':') return -1;
                 (*i)++;
             }
-            if (jparse_value(j, i, depth + 1) < 0) return -1;
+            int value = jparse_value(j, i, depth + 1);
+            if (value < 0) return value;
             j->t[tok].nchild++;
         }
         j->t[tok].ntok = j->ntok - tok;
@@ -64,9 +79,11 @@ static int jparse_value(gjson_t *j, int *i, int depth) {
     int len = *i - start;
     if (len <= 0) return -1;
     gjtype_t t = JS_NUM;
-    if (!strncmp(j->s + start, "true", 4) || !strncmp(j->s + start, "false", 5)) t = JS_BOOL;
-    else if (!strncmp(j->s + start, "null", 4)) t = JS_NULL;
+    if ((len == 4 && !memcmp(j->s + start, "true", 4)) ||
+        (len == 5 && !memcmp(j->s + start, "false", 5))) t = JS_BOOL;
+    else if (len == 4 && !memcmp(j->s + start, "null", 4)) t = JS_NULL;
     int tok = jpush(j, t, start);
+    if (tok < 0) return tok;
     j->t[tok].len = len;
     return tok;
 }
@@ -74,9 +91,12 @@ int gjson_parse_impl(gjson_t *j, const char *s, int n) {
     j->s = s; j->n = n; j->t = NULL; j->ntok = j->cap = 0;
     int i = 0;
     int root = jparse_value(j, &i, 0);
-    if (root != 0) return -1;
-    jws(j, &i);
-    return i == n ? 0 : -1;
+    if (root == 0) {
+        jws(j, &i);
+        if (i == n) return 0;
+    }
+    free(j->t); j->t = NULL; j->ntok = j->cap = 0;
+    return root == -2 ? -2 : -1;
 }
 
 // lookups. All take/return token indices; -1 = not found (safe to pass through).

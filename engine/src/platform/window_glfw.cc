@@ -12,6 +12,7 @@
 
 #include "platform.hh"
 #include "sys.hh"
+#include "core/diag.h"
 
 // windows.h first: glfw3.h defines APIENTRY for itself when nothing has, and minwindef.h then
 // redefines it (C4005). In this order both agree.
@@ -33,7 +34,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
+
+#if defined(_WIN32)
+// glfw_impl.c: a new WGL context on a GLFW window's own HDC (see there for why that is enough)
+extern "C" {
+struct mare_wgl_request { int major, minor; int core, debug, no_error, robust; };
+void *mare_glfw_wgl_create_context(GLFWwindow *window, const mare_wgl_request *req);
+void  mare_glfw_wgl_adopt_context(GLFWwindow *window, void *context);
+void  mare_glfw_wgl_discard_context(GLFWwindow *window, void *context);
+}
+#endif
 
 namespace mare::platform {
 namespace {
@@ -96,8 +108,8 @@ public:
 
     void framebuffer_size(int *w, int *h) const override { int a = 0, b = 0; glfwGetFramebufferSize(w_, &a, &b); if (w) *w = a; if (h) *h = b; }
     void window_size(int *w, int *h) const override { int a = 0, b = 0; glfwGetWindowSize(w_, &a, &b); if (w) *w = a; if (h) *h = b; }
-    void set_title(const char *title) override { glfwSetWindowTitle(w_, title ? title : ""); }
-    void set_swap_interval(int interval) override { if (has_context_) { glfwMakeContextCurrent(w_); glfwSwapInterval(interval); } }
+    void set_title(const char *title) override { title_ = title ? title : ""; glfwSetWindowTitle(w_, title_.c_str()); }
+    void set_swap_interval(int interval) override { swap_interval_ = interval; if (has_context_) { glfwMakeContextCurrent(w_); glfwSwapInterval(interval); } }
     float refresh_hz() const override {
         GLFWmonitor *m = glfwGetPrimaryMonitor();
         const GLFWvidmode *mode = m ? glfwGetVideoMode(m) : nullptr;
@@ -198,6 +210,62 @@ public:
         glfwFocusWindow(w_);
     }
 
+    void remember(const char *title, int swap_interval) { title_ = title; swap_interval_ = swap_interval; }
+    std::unique_ptr<Window> recreate(const WindowDesc &base) override {
+        if (!has_context_ || base.no_client_api) return nullptr;
+        WindowDesc desc = base;
+        desc.title = title_.c_str();
+        desc.swap_interval = swap_interval_;
+        desc.visible = glfwGetWindowAttrib(w_, GLFW_VISIBLE) != 0;
+        desc.centered = false;
+        desc.fullscreen = false;                    // re-entered below through set_display_mode
+        // Windowed: where the window is now. Borderless/fullscreen: the windowed rect it came
+        // from, so leaving that mode later still returns to the user's window.
+        int x = 0, y = 0, w = 0, h = 0;
+        bool maximized = false;
+        if (mode_ != kWindowed && have_rect_) {
+            x = wx_; y = wy_; w = ww_; h = wh_; maximized = was_max_;
+        } else {
+            glfwGetWindowPos(w_, &x, &y); glfwGetWindowSize(w_, &w, &h);
+            maximized = mode_ == kWindowed && glfwGetWindowAttrib(w_, GLFW_MAXIMIZED) != 0;
+        }
+        if (w > 0 && h > 0) { desc.width = w; desc.height = h; }
+        desc.positioned = true; desc.x = x; desc.y = y;
+        desc.maximized = maximized;
+        std::unique_ptr<Window> replacement = create_window(desc);
+        if (!replacement) return nullptr;
+        auto *next = static_cast<GlfwWindow *>(replacement.get());
+        if (mode_ != kWindowed) next->set_display_mode(mode_);
+        if (should_close()) next->request_close();
+        return replacement;
+    }
+
+    bool recreate_context(const WindowDesc &desc, bool (*ready)(void *), void *user) override {
+#if defined(_WIN32)
+        if (!has_context_ || desc.no_client_api || (desc.gl_robust && desc.no_error)) return false;
+        mare_wgl_request req = {};
+        req.major = desc.gl_any_version ? 1 : desc.gl_major;
+        req.minor = desc.gl_any_version ? 0 : desc.gl_minor;
+        req.core = !desc.gl_any_version && desc.gl_core;
+        req.debug = desc.debug; req.no_error = desc.no_error; req.robust = desc.gl_robust;
+        void *context = mare_glfw_wgl_create_context(w_, &req);
+        if (!context) {
+            LOG_WARN("platform", "could not make a replacement GL context on the window (Windows error %lu)", GetLastError());
+            return false;
+        }
+        if (ready && !ready(user)) {
+            mare_glfw_wgl_discard_context(w_, context);
+            return false;
+        }
+        mare_glfw_wgl_adopt_context(w_, context);
+        glfwSwapInterval(swap_interval_);
+        return true;
+#else
+        (void)desc; (void)ready; (void)user;
+        return false;                               // GLX/EGL/NSGL: the window is replaced instead
+#endif
+    }
+
 private:
     // The monitor holding the window's centre (the primary one when it is off every screen).
     GLFWmonitor *current_monitor() const {
@@ -216,6 +284,8 @@ private:
     bool has_context_ = true;
     std::vector<GLFWcursor *> cursors_;
     int cursor_id_ = -1;
+    std::string title_;
+    int swap_interval_ = 1;
     int mode_ = kWindowed;
     int wx_ = 0, wy_ = 0, ww_ = 0, wh_ = 0; bool have_rect_ = false, was_max_ = false;
     double scroll_ = 0;
@@ -226,6 +296,10 @@ private:
 }  // namespace
 
 std::unique_ptr<Window> create_window(const WindowDesc &desc) {
+    if (desc.gl_robust && (desc.no_client_api || desc.no_error)) {
+        LOG_ERROR("platform", "GL reset notification requires an error-reporting OpenGL context");
+        return nullptr;
+    }
     if (!g_glfw_up) {
         glfwSetErrorCallback(error_cb);
         if (!glfwInit()) return nullptr;
@@ -252,6 +326,7 @@ std::unique_ptr<Window> create_window(const WindowDesc &desc) {
     if (desc.srgb) glfwWindowHint(GLFW_SRGB_CAPABLE, GLFW_TRUE);
     if (desc.debug) glfwWindowHint(GLFW_CONTEXT_DEBUG, GLFW_TRUE);
     if (desc.no_error) glfwWindowHint(GLFW_CONTEXT_NO_ERROR, GLFW_TRUE);
+    if (desc.gl_robust) glfwWindowHint(GLFW_CONTEXT_ROBUSTNESS, GLFW_LOSE_CONTEXT_ON_RESET);
     if (desc.depth_bits > 0) glfwWindowHint(GLFW_DEPTH_BITS, desc.depth_bits);
     GLFWmonitor *mon = glfwGetPrimaryMonitor();
     const GLFWvidmode *mode = mon ? glfwGetVideoMode(mon) : nullptr;
@@ -259,6 +334,10 @@ std::unique_ptr<Window> create_window(const WindowDesc &desc) {
         int xpos = 0, ypos = 0; glfwGetMonitorWorkarea(mon, &xpos, &ypos, nullptr, nullptr);
         glfwWindowHint(GLFW_POSITION_X, xpos + (mode->width - desc.width) / 2);
         glfwWindowHint(GLFW_POSITION_Y, ypos + (mode->height - desc.height) / 2);
+    }
+    if (desc.positioned && !desc.fullscreen) {
+        glfwWindowHint(GLFW_POSITION_X, desc.x);
+        glfwWindowHint(GLFW_POSITION_Y, desc.y);
     }
     if (desc.fullscreen && mode) {
         glfwWindowHint(GLFW_RED_BITS, mode->redBits); glfwWindowHint(GLFW_GREEN_BITS, mode->greenBits);
@@ -271,13 +350,21 @@ std::unique_ptr<Window> create_window(const WindowDesc &desc) {
         w = glfwCreateWindow(desc.width, desc.height, desc.title ? desc.title : "mare", fs, nullptr);
     }
     if (!w) { if (g_windows <= 0) { glfwTerminate(); g_glfw_up = false; } return nullptr; }
+    if (desc.gl_robust && glfwGetWindowAttrib(w, GLFW_CONTEXT_ROBUSTNESS) != GLFW_LOSE_CONTEXT_ON_RESET) {
+        LOG_WARN("platform", "GL reset notification is not supported by this context");
+        glfwDestroyWindow(w);
+        if (g_windows <= 0) { glfwTerminate(); g_glfw_up = false; }
+        return nullptr;
+    }
     if (desc.maximized) glfwMaximizeWindow(w);
     if (desc.visible) glfwShowWindow(w);
     if (!desc.no_client_api) {
         glfwMakeContextCurrent(w);
         glfwSwapInterval(desc.swap_interval);
     }
-    return std::unique_ptr<Window>(new GlfwWindow(w, !desc.no_client_api));
+    auto *window = new GlfwWindow(w, !desc.no_client_api);
+    window->remember(desc.title ? desc.title : "mare", desc.swap_interval);
+    return std::unique_ptr<Window>(window);
 }
 
 const char *backend_name() { return "glfw3"; }
